@@ -1,0 +1,1908 @@
+package zalo
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/kami2k1/zalo-api/event"
+	"github.com/kami2k1/zalo-api/model"
+)
+
+const (
+	videoPT                = 97
+	videoPTFrag            = 98
+	audioPT                = 112
+	zaloFragIndicator      = 0x1C
+	rtpMaxPayload          = 1200
+	videoIDRIntervalFrames = 24
+	audioSampleRate        = 16000
+	audioFrameSamples      = 320
+)
+
+var (
+	opusSilenceFrame = []byte{0x48, 0x0B, 0xE4, 0xFA, 0xC7, 0x05}
+
+	h264SPS = []byte{
+		0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x05, 0x07, 0xEC, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00,
+		0x00, 0x07, 0x83, 0xC5, 0x8B, 0xA8,
+	}
+	h264PPS = []byte{0x68, 0xCE, 0x0F, 0x2C, 0x80}
+	h264IDR = []byte{
+		0x65, 0x88, 0x84, 0x5C, 0x46, 0x28, 0x00, 0x08, 0x6C, 0xC7, 0x00, 0x02, 0x51, 0xC0, 0x19, 0x39,
+		0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39,
+		0x39, 0x3A, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+		0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+		0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+		0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+		0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBC,
+	}
+	h264IDRAlt = []byte{
+		0x65, 0x88, 0x82, 0x1F, 0x11, 0x8A, 0x00, 0x02, 0x22, 0xF1, 0xC0, 0x00, 0xB4, 0x70, 0x01, 0x93,
+		0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93,
+		0x93, 0x93, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+		0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+		0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+		0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+		0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+		0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+		0xEB, 0xAE, 0xBA, 0xEB, 0xC0,
+	}
+	h264PSlices = [][]byte{
+		{0x41, 0x9A, 0x21, 0x70, 0x09, 0x6C},
+		{0x41, 0x9A, 0x41, 0x70, 0x09, 0x6C},
+		{0x41, 0x9A, 0x61, 0x70, 0x09, 0x6C},
+		{0x41, 0x9A, 0x81, 0x70, 0x09, 0x6C},
+		{0x41, 0x9A, 0xA1, 0x70, 0x09, 0x6C},
+		{0x41, 0x9A, 0xC1, 0x70, 0x09, 0x6C},
+		{0x41, 0x9A, 0xE1, 0x70, 0x09, 0x6C},
+		{0x41, 0x9B, 0x01, 0x70, 0x09, 0x6C},
+		{0x41, 0x9B, 0x21, 0x70, 0x09, 0x6C},
+		{0x41, 0x9B, 0x41, 0x70, 0x09, 0x6C},
+		{0x41, 0x9B, 0x61, 0x70, 0x09, 0x6C},
+		{0x41, 0x9B, 0x81, 0x70, 0x09, 0x6C},
+		{0x41, 0x9B, 0xA1, 0x70, 0x09, 0x6C},
+		{0x41, 0x9B, 0xC1, 0x70, 0x09, 0x6C},
+	}
+)
+
+type MediaCallConfig struct {
+	CalleeID    model.ID
+	IsVideo     bool
+	MediaPath   string
+	Playlist    []string
+	VideoAspect string
+	VideoPath   string
+	AudioPath   string
+	LoopMedia   bool
+	OnRinging   func(callID int)
+	OnAnswered  func(callID int)
+	OnEnded     func(callID int, reason string)
+	OnLog       func(tag string, msg string)
+}
+
+type MediaCallStats struct {
+	AudioTxPackets uint32
+	VideoTxPackets uint32
+	VideoTxFrames  uint32
+	AudioRxPackets uint32
+	VideoRxPackets uint32
+	RTCPTxPackets  uint32
+	RTCPRxPackets  uint32
+}
+
+type MediaCallSession struct {
+	client       *Client
+	callCtx      context.Context
+	cfg          MediaCallConfig
+	callID       int
+	fromUID32    uint32
+	partnerUID32 uint32
+	sessID       string
+	isCallee     bool
+	rtpIP        string
+	rtcpIP       string
+	relayToken   atomic.Uint32
+	serverTokens map[string]uint32
+	mu           sync.Mutex
+	rtpConn      *net.UDPConn
+	rtcpConn     *net.UDPConn
+	unsubSignal  func()
+	connected    atomic.Bool
+	startedAt    time.Time
+	audioCh      chan []byte
+	videoCh      chan []byte
+	ffmpegProcs  []*exec.Cmd
+	ringCh       chan struct{}
+	ringOnce     sync.Once
+	answerCh     chan struct{}
+	answerOnce   sync.Once
+	doneCh       chan struct{}
+	doneOnce     sync.Once
+	audioTxPkts  atomic.Uint32
+	videoTxPkts  atomic.Uint32
+	videoTxFrms  atomic.Uint32
+	audioRxPkts  atomic.Uint32
+	videoRxPkts  atomic.Uint32
+	rtcpTxPkts   atomic.Uint32
+	rtcpRxPkts   atomic.Uint32
+}
+
+type zrtpRelayServer struct {
+	RTP      string
+	RTCP     string
+	RTPIPv6  string
+	RTCPIPv6 string
+	TPType   int
+}
+
+type zrtpProbeResult struct {
+	LocalPort    int
+	PublicIP     string
+	PublicPort   int
+	EchoStats    map[string][2]int
+	SelectedRTP  string
+	Token        uint32
+	ServerTokens map[string]uint32
+}
+
+type rtpRxStats struct {
+	started       bool
+	baseSeq       uint16
+	maxSeq        uint16
+	cycles        uint32
+	received      uint32
+	expectedPrior uint32
+	receivedPrior uint32
+}
+
+func (r *rtpRxStats) update(seq uint16) bool {
+	gap := false
+	if !r.started {
+		r.started = true
+		r.baseSeq = seq
+		r.maxSeq = seq
+	} else {
+		d := seq - r.maxSeq
+		if d != 0 && d < 0x8000 {
+			gap = d > 1
+			if seq < r.maxSeq {
+				r.cycles += 1 << 16
+			}
+			r.maxSeq = seq
+		}
+	}
+	r.received++
+	return gap
+}
+
+func (r *rtpRxStats) block(ssrc uint32, lsr uint32, dlsr uint32) ([]byte, bool) {
+	if !r.started {
+		return nil, false
+	}
+	extMax := r.cycles | uint32(r.maxSeq)
+	expected := (extMax - uint32(r.baseSeq)) + 1
+	var lostTotal uint32
+	if expected > r.received {
+		lostTotal = expected - r.received
+		if lostTotal > 0x7FFFFF {
+			lostTotal = 0x7FFFFF
+		}
+	}
+	expInt := expected - r.expectedPrior
+	rcvInt := r.received - r.receivedPrior
+	r.expectedPrior = expected
+	r.receivedPrior = r.received
+	var lostInt uint32
+	if expInt > rcvInt {
+		lostInt = expInt - rcvInt
+	}
+	var fraction uint8
+	if expInt > 0 {
+		f := (uint64(lostInt) * 256) / uint64(expInt)
+		if f > 255 {
+			f = 255
+		}
+		fraction = uint8(f)
+	}
+	b := make([]byte, 24)
+	binary.BigEndian.PutUint32(b[0:4], ssrc)
+	b[4] = fraction
+	var lt [4]byte
+	binary.BigEndian.PutUint32(lt[:], lostTotal)
+	copy(b[5:8], lt[1:4])
+	binary.BigEndian.PutUint32(b[8:12], extMax)
+	binary.BigEndian.PutUint32(b[16:20], lsr)
+	binary.BigEndian.PutUint32(b[20:24], dlsr)
+	return b, true
+}
+
+func (s *CallService) DialMediaCall(ctx context.Context, cfg MediaCallConfig) (*MediaCallSession, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: call service is unavailable")
+	}
+	if cfg.CalleeID.IsEmpty() {
+		return nil, errors.New("zalo: callee ID is required")
+	}
+	WarmMediaCache(cfg)
+	nowMs := time.Now().UnixMilli()
+	reqCallID := int((nowMs % 1_800_000_000) + 100_000_000)
+	reqType := CallTypeVoice
+	if cfg.IsVideo {
+		reqType = CallTypeVideo
+	}
+	req401 := map[string]any{
+		"calleeId":    cfg.CalleeID.String(),
+		"callId":      reqCallID,
+		"codec":       "[]",
+		"typeRequest": reqType,
+		"imei":        identityIMEI(s.client),
+	}
+	raw401, err := s.GetServerInfo(ctx, req401)
+	if err != nil {
+		return nil, fmt.Errorf("zalo: requestcall (401) failed: %w", err)
+	}
+	parsed401 := unwrapCallDataMap(raw401)
+	if st := mapInt(parsed401, "status"); st != 0 {
+		msg := mapStr(parsed401, "msg")
+		if msg == "" {
+			msg = "requestcall refused"
+		}
+		return nil, fmt.Errorf("zalo: requestcall (401) status=%d msg=%s", st, msg)
+	}
+	realCallID := mapInt(parsed401, "id")
+	if realCallID <= 0 {
+		realCallID = reqCallID
+	}
+	fromUID32 := resolveFromUID32(s.client, parsed401)
+	partnerUID32 := resolvePartnerUID32(cfg.CalleeID.String(), parsed401)
+	sessIDRaw := mapStr(parsed401, "sessId", "session")
+	if sessIDRaw == "" {
+		sessIDRaw = generateCallSession()
+	}
+
+	sess := &MediaCallSession{
+		client:       s.client,
+		callCtx:      ctx,
+		cfg:          cfg,
+		callID:       realCallID,
+		fromUID32:    fromUID32,
+		partnerUID32: partnerUID32,
+		sessID:       sessIDRaw,
+		serverTokens: make(map[string]uint32),
+		audioCh:      make(chan []byte, 64),
+		videoCh:      make(chan []byte, 48),
+		ringCh:       make(chan struct{}),
+		answerCh:     make(chan struct{}),
+		doneCh:       make(chan struct{}),
+	}
+	sess.logf("401", "callId=%d fromUID32=%d partnerUID32=%d sessLen=%d", realCallID, fromUID32, partnerUID32, len(sessIDRaw))
+
+	probe, err := sess.startZRTPRelayProbe(ctx, parsed401)
+	if err != nil {
+		return nil, err
+	}
+	sess.logf("ZRTP", "localPort=%d token=%d selected=%s public=%s:%d", probe.LocalPort, probe.Token, probe.SelectedRTP, probe.PublicIP, probe.PublicPort)
+
+	rtpIP, rtcpIP, sessID, codecStr, extendStr := buildPureGoInviteFields(parsed401, cfg.IsVideo, probe)
+	if sessID != "" {
+		sess.sessID = sessID
+	}
+	sess.rtpIP = rtpIP
+	sess.rtcpIP = rtcpIP
+
+	sess.unsubSignal = s.client.Handle.OnCallSignal(func(evCtx context.Context, sig event.CallSignal) {
+		sess.handleCallSignal(evCtx, sig)
+	})
+
+	req416 := map[string]any{
+		"callId":      realCallID,
+		"calleeId":    cfg.CalleeID.String(),
+		"codec":       codecStr,
+		"extendData":  extendStr,
+		"rtcpAddress": rtcpIP,
+		"rtpAddress":  rtpIP,
+		"session":     sess.sessID,
+		"imei":        identityIMEI(s.client),
+		"subCommand":  3,
+	}
+	raw416, err := s.SendRequest(ctx, req416)
+	if err != nil {
+		_ = sess.Close()
+		return nil, fmt.Errorf("zalo: request (416) failed: %w", err)
+	}
+	parsed416 := unwrapCallDataMap(raw416)
+	if st := mapInt(parsed416, "status"); st != 0 {
+		_ = sess.Close()
+		msg := mapStr(parsed416, "msg")
+		return nil, fmt.Errorf("zalo: request (416) status=%d msg=%s", st, msg)
+	}
+	sess.logf("416", "ringing request sent rtp=%s rtcp=%s", rtpIP, rtcpIP)
+
+	go sess.keepaliveLoop(ctx, collectRelayServers(parsed401))
+	return sess, nil
+}
+
+func (m *MediaCallSession) CallID() int {
+	return m.callID
+}
+
+func (m *MediaCallSession) Answered() <-chan struct{} {
+	return m.answerCh
+}
+
+func (m *MediaCallSession) Ringing() <-chan struct{} {
+	return m.ringCh
+}
+
+func (m *MediaCallSession) Done() <-chan struct{} {
+	return m.doneCh
+}
+
+func (m *MediaCallSession) Stats() MediaCallStats {
+	return MediaCallStats{
+		AudioTxPackets: m.audioTxPkts.Load(),
+		VideoTxPackets: m.videoTxPkts.Load(),
+		VideoTxFrames:  m.videoTxFrms.Load(),
+		AudioRxPackets: m.audioRxPkts.Load(),
+		VideoRxPackets: m.videoRxPkts.Load(),
+		RTCPTxPackets:  m.rtcpTxPkts.Load(),
+		RTCPRxPackets:  m.rtcpRxPkts.Load(),
+	}
+}
+
+func (m *MediaCallSession) Close() error {
+	m.markDone("closed")
+	if m.unsubSignal != nil {
+		m.unsubSignal()
+	}
+	m.mu.Lock()
+	procs := m.ffmpegProcs
+	m.ffmpegProcs = nil
+	rtpConn := m.rtpConn
+	rtcpConn := m.rtcpConn
+	rtpIP := m.rtpIP
+	m.mu.Unlock()
+
+	for _, p := range procs {
+		if p != nil && p.Process != nil {
+			_ = p.Process.Kill()
+		}
+	}
+	if rtpConn != nil && rtpIP != "" {
+		if addr, err := net.ResolveUDPAddr("udp", rtpIP); err == nil {
+			pktEnd := buildZRTPEndPacket(m.fromUID32, uint32(m.callID), m.sessID)
+			_, _ = rtpConn.WriteToUDP(pktEnd, addr)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if m.connected.Load() {
+		_, _ = m.client.Call.EndCall(ctx, m.cfg.CalleeID, m.callID)
+		dur := int(time.Since(m.startedAt).Seconds())
+		_, _ = m.client.Call.SendUpdateChange(ctx, map[string]any{
+			"call_id":    m.callID,
+			"partner_id": m.cfg.CalleeID.String(),
+			"status":     0,
+			"logdata":    "{}",
+			"duration":   dur,
+			"role":       1,
+		})
+	} else {
+		callType := CallTypeVoice
+		if m.cfg.IsVideo {
+			callType = CallTypeVideo
+		}
+		_, _ = m.client.Call.CancelCall(ctx, m.cfg.CalleeID, m.callID, callType)
+	}
+	if rtpConn != nil {
+		_ = rtpConn.Close()
+	}
+	if rtcpConn != nil && rtcpConn != rtpConn {
+		_ = rtcpConn.Close()
+	}
+	return nil
+}
+
+func (m *MediaCallSession) logf(tag string, format string, args ...any) {
+	if m.cfg.OnLog != nil {
+		m.cfg.OnLog(tag, fmt.Sprintf(format, args...))
+	}
+}
+
+func (m *MediaCallSession) markDone(reason string) {
+	m.doneOnce.Do(func() {
+		close(m.doneCh)
+		if m.cfg.OnEnded != nil {
+			go m.cfg.OnEnded(m.callID, reason)
+		}
+	})
+}
+
+func (m *MediaCallSession) handleCallSignal(_ context.Context, sig event.CallSignal) {
+	var dataMap map[string]any
+	if len(sig.Data) > 0 {
+		_ = json.Unmarshal(sig.Data, &dataMap)
+	}
+	sigCallID := sig.CallID
+	if sigCallID == 0 {
+		sigCallID = int64(mapInt(dataMap, "callId", "id"))
+	}
+	if sigCallID == 0 {
+		if params, ok := dataMap["params"].(string); ok && params != "" {
+			var pm map[string]any
+			if json.Unmarshal([]byte(params), &pm) == nil {
+				sigCallID = int64(mapInt(pm, "id", "callId"))
+			}
+		}
+	}
+	if sigCallID != int64(m.callID) {
+		return
+	}
+	m.logf("EVT", "act=%s callId=%d data=%s", sig.Action, sigCallID, string(sig.Data))
+
+	switch sig.Action {
+	case "ring_ring", "group_ring_ring":
+		if puid := mapUint32(dataMap, "uidFrom", "fromId"); puid != 0 && puid != m.fromUID32 {
+			m.partnerUID32 = puid
+		}
+		m.ringOnce.Do(func() {
+			close(m.ringCh)
+			if m.cfg.OnRinging != nil {
+				go m.cfg.OnRinging(m.callID)
+			}
+		})
+	case "answer", "group_answer":
+		status := mapInt(dataMap, "status")
+		if status == 5 && !m.connected.Load() {
+			return
+		}
+		if status != 0 {
+			m.markDone(fmt.Sprintf("rejected_status_%d", status))
+			return
+		}
+		if puid := mapUint32(dataMap, "uidFrom", "fromId"); puid != 0 && puid != m.fromUID32 {
+			m.partnerUID32 = puid
+		}
+		if m.connected.Swap(true) {
+			return
+		}
+		m.startedAt = time.Now()
+		mediaParams := parseSignalMediaParams(dataMap)
+		if selSrv := mapStr(mediaParams, "rtpSerIp", "rtpIP"); selSrv != "" {
+			m.mu.Lock()
+			m.rtpIP = selSrv
+			m.rtcpIP = selSrv
+			tok := m.serverTokens[selSrv]
+			if tok != 0 {
+				m.relayToken.Store(tok)
+			}
+			m.mu.Unlock()
+			if tok == 0 && m.rtpConn != nil {
+				if addr, err := net.ResolveUDPAddr("udp", selSrv); err == nil {
+					pktInit := buildZRTPInitPacket(!m.isCallee, m.fromUID32, m.partnerUID32, uint32(m.callID), 2, m.sessID)
+					_, _ = m.rtpConn.WriteToUDP(pktInit, addr)
+				}
+			}
+			m.logf("MEDIA", "switched relay to rtpSerIp=%s token=%d", selSrv, m.relayToken.Load())
+		}
+		if m.rtpConn != nil && m.rtpIP != "" {
+			if addr, err := net.ResolveUDPAddr("udp", m.rtpIP); err == nil {
+				pktPing := buildZRTPPingPacket(m.fromUID32, m.relayToken.Load(), m.sessID)
+				_, _ = m.rtpConn.WriteToUDP(pktPing, addr)
+			}
+		}
+		go func() {
+			ackCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			_, _ = m.client.Call.SendChange(ackCtx, map[string]any{
+				"calleeId": m.cfg.CalleeID.String(),
+				"callId":   m.callID,
+				"status":   0,
+			})
+			time.Sleep(220 * time.Millisecond)
+			feedCtx := m.callCtx
+			if feedCtx == nil {
+				feedCtx = context.Background()
+			}
+			m.startMediaFeeders(feedCtx)
+			go m.runMediaLoop()
+			if m.cfg.IsVideo {
+				time.Sleep(250 * time.Millisecond)
+				_, _ = m.client.Call.GetInfo(ackCtx, map[string]any{
+					"calleeId": m.cfg.CalleeID.String(),
+					"callId":   m.callID,
+					"isOnCam":  1,
+					"isOnMic":  0,
+					"data":     "",
+				})
+				time.Sleep(350 * time.Millisecond)
+				_, _ = m.client.Call.GetInfo(ackCtx, map[string]any{
+					"calleeId": m.cfg.CalleeID.String(),
+					"callId":   m.callID,
+					"isOnCam":  -1,
+					"isOnMic":  0,
+					"data":     "",
+				})
+			} else {
+				time.Sleep(250 * time.Millisecond)
+				_, _ = m.client.Call.GetInfo(ackCtx, map[string]any{
+					"calleeId": m.cfg.CalleeID.String(),
+					"callId":   m.callID,
+					"isOnCam":  -1,
+					"isOnMic":  0,
+					"data":     "",
+				})
+			}
+		}()
+		m.answerOnce.Do(func() {
+			close(m.answerCh)
+			if m.cfg.OnAnswered != nil {
+				go m.cfg.OnAnswered(m.callID)
+			}
+		})
+	case "end_call", "cancel", "group_end_call", "group_cancel":
+		m.markDone(sig.Action)
+	}
+}
+
+func (m *MediaCallSession) startZRTPRelayProbe(_ context.Context, parsed401 map[string]any) (*zrtpProbeResult, error) {
+	rtpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return nil, err
+	}
+	_ = rtpConn.SetWriteBuffer(1048576)
+	_ = rtpConn.SetReadBuffer(1048576)
+	rtcpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		rtcpConn = rtpConn
+	} else {
+		_ = rtcpConn.SetWriteBuffer(1048576)
+		_ = rtcpConn.SetReadBuffer(1048576)
+	}
+	m.rtpConn = rtpConn
+	m.rtcpConn = rtcpConn
+
+	localPort := 60020
+	if la, ok := rtpConn.LocalAddr().(*net.UDPAddr); ok && la.Port > 0 {
+		localPort = la.Port
+	}
+	probe := &zrtpProbeResult{
+		LocalPort:    localPort,
+		EchoStats:    make(map[string][2]int),
+		ServerTokens: make(map[string]uint32),
+	}
+	servers := collectRelayServers(parsed401)
+	pktInit := buildZRTPInitPacket(!m.isCallee, m.fromUID32, m.partnerUID32, uint32(m.callID), 2, m.sessID)
+	tsNow := strconv.FormatInt(time.Now().Unix(), 10)
+	tStart := time.Now()
+	var echoSeq uint32 = 1
+
+	for burst := 0; burst < 2; burst++ {
+		for _, srv := range servers {
+			addr, err := net.ResolveUDPAddr("udp", srv.RTP)
+			if err != nil {
+				continue
+			}
+			_, _ = rtpConn.WriteToUDP(pktInit, addr)
+			for i := 0; i < 7; i++ {
+				pktEcho := buildZRTPEchoPacket(echoSeq, tsNow)
+				echoSeq++
+				_, _ = rtpConn.WriteToUDP(pktEcho, addr)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	deadline := time.Now().Add(320 * time.Millisecond)
+	buf := make([]byte, 1500)
+	for time.Now().Before(deadline) {
+		_ = rtpConn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		n, peer, err := rtpConn.ReadFromUDP(buf)
+		if err != nil {
+			continue
+		}
+		peerStr := peer.String()
+		rttMs := int(time.Since(tStart).Milliseconds())
+		if rttMs < 1 {
+			rttMs = 1
+		}
+		if n >= 21 && buf[0] == 0x01 && buf[1] == 0x01 {
+			cmd := binary.LittleEndian.Uint16(buf[18:20])
+			if cmd == 0x0005 {
+				cur := probe.EchoStats[peerStr]
+				cur[0]++
+				if cur[1] == 0 {
+					cur[1] = rttMs
+				} else {
+					cur[1] = (cur[1] + rttMs) / 2
+				}
+				probe.EchoStats[peerStr] = cur
+			}
+		} else if code, retCall, token, pubIP, pubPort, ok := parseZRTPInitResponse(buf[:n]); ok {
+			m.logf("ZRTP<", "from=%s res=%d call=%d token=%d pub=%s:%d", peerStr, code, retCall, token, pubIP, pubPort)
+			if code == 0 {
+				probe.ServerTokens[peerStr] = token
+				m.mu.Lock()
+				m.serverTokens[peerStr] = token
+				m.mu.Unlock()
+				if probe.SelectedRTP == "" {
+					probe.SelectedRTP = peerStr
+					probe.Token = token
+					m.relayToken.Store(token)
+				}
+				if probe.PublicIP == "" && pubIP != "" && pubPort > 0 {
+					probe.PublicIP = pubIP
+					probe.PublicPort = pubPort
+				}
+				pktPing := buildZRTPPingPacket(m.fromUID32, token, m.sessID)
+				_, _ = rtpConn.WriteToUDP(pktPing, peer)
+			}
+		}
+	}
+	_ = rtpConn.SetReadDeadline(time.Time{})
+	return probe, nil
+}
+
+func (m *MediaCallSession) keepaliveLoop(ctx context.Context, servers []zrtpRelayServer) {
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+	var seq uint32 = 20
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.doneCh:
+			return
+		case <-ticker.C:
+			if m.rtpConn == nil {
+				return
+			}
+			curToken := m.relayToken.Load()
+			if curToken == 0 {
+				pktInit := buildZRTPInitPacket(!m.isCallee, m.fromUID32, m.partnerUID32, uint32(m.callID), 2, m.sessID)
+				pktEcho := buildZRTPEchoPacket(seq, strconv.FormatInt(time.Now().Unix(), 10))
+				seq++
+				for _, srv := range servers {
+					if addr, err := net.ResolveUDPAddr("udp", srv.RTP); err == nil {
+						_, _ = m.rtpConn.WriteToUDP(pktInit, addr)
+						_, _ = m.rtpConn.WriteToUDP(pktEcho, addr)
+					}
+				}
+			} else {
+				for _, srv := range servers {
+					m.mu.Lock()
+					tok := m.serverTokens[srv.RTP]
+					m.mu.Unlock()
+					if tok == 0 {
+						tok = curToken
+					}
+					pktPing := buildZRTPPingPacket(m.fromUID32, tok, m.sessID)
+					if addr, err := net.ResolveUDPAddr("udp", srv.RTP); err == nil {
+						_, _ = m.rtpConn.WriteToUDP(pktPing, addr)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (m *MediaCallSession) startMediaFeeders(ctx context.Context) {
+	items := m.mediaItems()
+	if len(items) == 0 {
+		return
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		m.logf("FFMPEG", "ffmpeg not found in PATH; using synthetic H264 + Opus silence")
+		return
+	}
+	var barrier *pairBarrier
+	if m.cfg.IsVideo {
+		barrier = newPairBarrier(2)
+	}
+	run := func(play func(item mediaItem) bool, enabled func(item mediaItem) bool) {
+		for {
+			for i, it := range items {
+				if enabled(it) {
+					m.logf("PLAYLIST", "item %d/%d vid=%q aud=%q", i+1, len(items), it.video, it.audio)
+					if !play(it) {
+						return
+					}
+				}
+				if barrier != nil && !barrier.wait(ctx, m.doneCh) {
+					return
+				}
+			}
+			if !m.cfg.LoopMedia {
+				return
+			}
+		}
+	}
+	go run(m.playAudioItem(ctx), func(it mediaItem) bool { return it.audio != "" })
+	if m.cfg.IsVideo {
+		go run(m.playVideoItem(ctx), func(it mediaItem) bool { return it.video != "" })
+	}
+}
+
+func (m *MediaCallSession) mediaItems() []mediaItem {
+	if len(m.cfg.Playlist) > 0 {
+		out := make([]mediaItem, 0, len(m.cfg.Playlist))
+		for _, p := range m.cfg.Playlist {
+			out = append(out, mediaItem{video: p, audio: p})
+		}
+		return out
+	}
+	it := mediaItem{video: m.cfg.VideoPath, audio: m.cfg.AudioPath}
+	if it.video == "" {
+		it.video = m.cfg.MediaPath
+	}
+	if it.audio == "" {
+		it.audio = m.cfg.MediaPath
+	}
+	if it.video == "" && it.audio == "" {
+		return nil
+	}
+	return []mediaItem{it}
+}
+
+func (m *MediaCallSession) stopped(ctx context.Context) bool {
+	select {
+	case <-m.doneCh:
+		return true
+	case <-ctx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *MediaCallSession) playAudioItem(ctx context.Context) func(mediaItem) bool {
+	return func(it mediaItem) bool {
+		if cached, err := ensureAudioCache(it.audio); err == nil {
+			if m.feedOpusFromCache(ctx, cached) {
+				return !m.stopped(ctx)
+			}
+		}
+		if m.stopped(ctx) {
+			return false
+		}
+		m.feedOpusFromFFmpeg(ctx, it.audio)
+		return !m.stopped(ctx)
+	}
+}
+
+func (m *MediaCallSession) playVideoItem(ctx context.Context) func(mediaItem) bool {
+	return func(it mediaItem) bool {
+		if cached, err := ensureVideoCache(it.video, m.cfg.VideoAspect); err == nil {
+			if m.feedH264FromCache(ctx, cached) {
+				return !m.stopped(ctx)
+			}
+		}
+		if m.stopped(ctx) {
+			return false
+		}
+		m.feedH264FromFFmpeg(ctx, it.video)
+		return !m.stopped(ctx)
+	}
+}
+
+func (m *MediaCallSession) feedOpusFromFFmpeg(ctx context.Context, path string) {
+	args := audioFFmpegArgs(path, false, "pipe:1")
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.ffmpegProcs = append(m.ffmpegProcs, cmd)
+	m.mu.Unlock()
+
+	_ = readOggOpusPackets(stdout, func(pkt []byte) bool {
+		select {
+		case <-m.doneCh:
+			return false
+		case <-ctx.Done():
+			return false
+		case m.audioCh <- pkt:
+			return true
+		}
+	})
+	_ = cmd.Wait()
+}
+
+func (m *MediaCallSession) feedH264FromFFmpeg(ctx context.Context, path string) {
+	args := videoFFmpegArgs(path, false, "pipe:1", 480, 848)
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.ffmpegProcs = append(m.ffmpegProcs, cmd)
+	m.mu.Unlock()
+
+	buf := make([]byte, 8192)
+	var acc []byte
+	for {
+		n, rErr := stdout.Read(buf)
+		if n > 0 {
+			acc = append(acc, buf[:n]...)
+			for {
+				pos := findAUDDelimiter(acc, 6)
+				if pos < 0 {
+					break
+				}
+				chunk := append([]byte(nil), acc[:pos]...)
+				acc = acc[pos:]
+				clean := stripLeadingAUD(chunk)
+				if len(clean) > 0 {
+					select {
+					case <-m.doneCh:
+						return
+					case <-ctx.Done():
+						return
+					case m.videoCh <- clean:
+					}
+				}
+			}
+			if len(acc) > 524288 {
+				acc = acc[:0]
+			}
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	_ = cmd.Wait()
+}
+
+func (m *MediaCallSession) runMediaLoop() {
+	m.mu.Lock()
+	rtpAddrStr := m.rtpIP
+	rtcpAddrStr := m.rtcpIP
+	m.mu.Unlock()
+
+	rtpAddr, err := net.ResolveUDPAddr("udp", rtpAddrStr)
+	if err != nil {
+		m.logf("MEDIA!", "invalid rtpAddr=%s: %v", rtpAddrStr, err)
+		return
+	}
+	rtcpAddr, err := net.ResolveUDPAddr("udp", rtcpAddrStr)
+	if err != nil {
+		rtcpAddr = rtpAddr
+	}
+	ssrc := m.fromUID32
+	if ssrc == 0 {
+		ssrc = 0x5A414C4F
+	}
+	vidSSRC := ssrc
+
+	var (
+		audSeq       uint16
+		audTS        uint32
+		audPktsTx    uint32
+		audOctetsTx  uint32
+		vidSeq       uint16
+		vidTS        uint32
+		vidFrameNo   uint32
+		vidGopPos    int
+		vidIDRParity uint8
+		vidPktsTx    uint32
+		vidOctetsTx  uint32
+		negoSeq      uint32 = 1
+		rxAudio      rtpRxStats
+		rxVideo      rtpRxStats
+		peerSSRC     uint32
+		lastPeerSR   uint32
+		lastPeerSRAt time.Time
+		wantKeyframe atomic.Bool
+		startedFileV bool
+	)
+
+	sendRTCPReports := func() {
+		var lsr, dlsr uint32
+		if lastPeerSR != 0 && !lastPeerSRAt.IsZero() {
+			lsr = lastPeerSR
+			dlsr = uint32(time.Since(lastPeerSRAt).Seconds() * 65536.0)
+		}
+		tok := m.relayToken.Load()
+		ntp := ntpNow()
+
+		audBlk, _ := rxAudio.block(peerSSRC, lsr, dlsr)
+		audSR := buildSenderReport(ssrc, ntp, audTS, audPktsTx, audOctetsTx, audBlk)
+		audSR = append(audSR, buildSDESEmpty(ssrc)...)
+		m.sendRTCPPacket(0x05, tok, audSR, rtcpAddr, rtpAddr)
+
+		if m.cfg.IsVideo {
+			vidBlk, _ := rxVideo.block(peerSSRC, lsr, dlsr)
+			sr := buildSenderReport(vidSSRC, ntp, vidTS, vidPktsTx, vidOctetsTx, vidBlk)
+			sr = append(sr, buildSDESEmpty(vidSSRC)...)
+			if peerSSRC != 0 {
+				sr = append(sr, buildREMB(vidSSRC, peerSSRC, 1_500_000)...)
+			}
+			m.sendRTCPPacket(0x0F, tok, sr, rtcpAddr, rtpAddr)
+			if tok != 0 {
+				negoPkt := buildZRTPIncallNegotiatePacket(m.partnerUID32, tok, negoSeq)
+				negoSeq++
+				_, _ = m.rtpConn.WriteToUDP(negoPkt, rtpAddr)
+			}
+		}
+	}
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			select {
+			case <-m.doneCh:
+				return
+			default:
+			}
+			_ = m.rtpConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			n, peer, err := m.rtpConn.ReadFromUDP(buf)
+			if err != nil {
+				continue
+			}
+			raw := buf[:n]
+			if code, _, token, _, _, ok := parseZRTPInitResponse(raw); ok && code == 0 && token != 0 {
+				m.mu.Lock()
+				m.serverTokens[peer.String()] = token
+				m.mu.Unlock()
+				if m.relayToken.Load() == 0 {
+					m.relayToken.Store(token)
+				}
+				continue
+			}
+			inner := unwrapZaloRelayRTP(raw)
+			if len(inner) < 12 {
+				continue
+			}
+			if inner[1] >= 200 && inner[1] <= 207 {
+				m.rtcpRxPkts.Add(1)
+				if mid, ok := srMiddleNTP(inner); ok {
+					lastPeerSR = mid
+					lastPeerSRAt = time.Now()
+				}
+				if rtcpRequestsKeyframe(inner) {
+					wantKeyframe.Store(true)
+					m.logf("RTCP<", "PLI/FIR from %s -> keyframe requested", peer.String())
+				}
+				continue
+			}
+			pt := inner[1] & 0x7F
+			seq := binary.BigEndian.Uint16(inner[2:4])
+			pSSRC := binary.BigEndian.Uint32(inner[8:12])
+			if pt == audioPT {
+				rxAudio.update(seq)
+				peerSSRC = pSSRC
+				cnt := m.audioRxPkts.Add(1)
+				if cnt == 1 || cnt%150 == 0 {
+					m.logf("RTP<A", "rx=%d seq=%d ssrc=%d len=%d", cnt, seq, pSSRC, n)
+				}
+			} else if pt == 96 || pt == videoPT || pt == videoPTFrag || pt == 121 || pt == 122 || raw[0] == 0x0E {
+				rxVideo.update(seq)
+				peerSSRC = pSSRC
+				cnt := m.videoRxPkts.Add(1)
+				if cnt == 1 || cnt%75 == 0 {
+					m.logf("RTP<V", "rx=%d pt=%d seq=%d ssrc=%d len=%d", cnt, pt, seq, pSSRC, n)
+				}
+			}
+		}
+	}()
+
+	audTicker := time.NewTicker(20 * time.Millisecond)
+	defer audTicker.Stop()
+	vidInterval := time.Second / 24
+	vidTicker := time.NewTicker(vidInterval)
+	defer vidTicker.Stop()
+	rtcpTicker := time.NewTicker(1 * time.Second)
+	defer rtcpTicker.Stop()
+
+	m.logf("MEDIA", "started loop rtp=%s rtcp=%s video=%v token=%d", rtpAddr.String(), rtcpAddr.String(), m.cfg.IsVideo, m.relayToken.Load())
+
+	for {
+		select {
+		case <-m.doneCh:
+			return
+		case <-audTicker.C:
+			var opusPkt []byte
+			select {
+			case p := <-m.audioCh:
+				opusPkt = p
+			default:
+				opusPkt = opusSilenceFrame
+			}
+			rtpPkt := buildAudioRTPPacket(audioPT, audSeq, audTS, ssrc, uint16(audPktsTx+1), opusPkt)
+			audSeq++
+			audTS += audioFrameSamples
+			audPktsTx++
+			audOctetsTx += uint32(len(opusPkt))
+			tok := m.relayToken.Load()
+			if tok != 0 {
+				wire := wrapZaloRelayPacket(0x03, tok, rtpPkt)
+				_, _ = m.rtpConn.WriteToUDP(wire, rtpAddr)
+			} else {
+				_, _ = m.rtpConn.WriteToUDP(rtpPkt, rtpAddr)
+			}
+			cnt := m.audioTxPkts.Add(1)
+			if cnt == 10 || cnt == 30 {
+				sendRTCPReports()
+			}
+			if cnt == 1 || cnt%250 == 0 {
+				m.logf("RTP>A", "tx=%d seq=%d ts=%d len=%d", cnt, audSeq-1, audTS-audioFrameSamples, len(opusPkt))
+			}
+
+		case <-vidTicker.C:
+			if !m.cfg.IsVideo {
+				continue
+			}
+			var auBytes []byte
+			select {
+			case au := <-m.videoCh:
+				auBytes = au
+				startedFileV = true
+			default:
+				if startedFileV {
+					continue
+				}
+				forceKF := vidFrameNo == 0 || vidGopPos >= len(h264PSlices) || vidFrameNo%videoIDRIntervalFrames == 0 || wantKeyframe.Swap(false)
+				idrNAL := h264IDR
+				if (vidIDRParity & 1) != 0 {
+					idrNAL = h264IDRAlt
+				}
+				if forceKF {
+					vidIDRParity++
+					vidGopPos = 0
+					auBytes = buildAnnexBAU(h264SPS, h264PPS, idrNAL)
+				} else {
+					pNAL := h264PSlices[vidGopPos]
+					vidGopPos++
+					auBytes = buildAnnexBAU(pNAL)
+				}
+			}
+			if len(auBytes) == 0 {
+				continue
+			}
+			payloads := packetizeZaloAU(auBytes, rtpMaxPayload)
+			lastIdx := len(payloads) - 1
+			tok := m.relayToken.Load()
+			for i, item := range payloads {
+				vpkt := buildRTPPacket(item.pt, i == lastIdx, vidSeq, vidTS, vidSSRC, item.payload)
+				vidSeq++
+				vidPktsTx++
+				vidOctetsTx += uint32(len(item.payload))
+				if tok != 0 {
+					wire := wrapZaloRelayPacket(0x0D, tok, vpkt)
+					_, _ = m.rtpConn.WriteToUDP(wire, rtpAddr)
+				} else {
+					_, _ = m.rtpConn.WriteToUDP(vpkt, rtpAddr)
+				}
+				m.videoTxPkts.Add(1)
+			}
+			vidFrameNo++
+			vidTS += 3750
+			fcnt := m.videoTxFrms.Add(1)
+			if fcnt == 1 || fcnt%48 == 0 {
+				m.logf("RTP>V", "frame=%d pkts=%d frags=%d auLen=%d idr=%v", fcnt, m.videoTxPkts.Load(), len(payloads), len(auBytes), auHasIDR(auBytes))
+			}
+
+		case <-rtcpTicker.C:
+			sendRTCPReports()
+		}
+	}
+}
+
+func (m *MediaCallSession) sendRTCPPacket(rtcpType uint8, tok uint32, pkt []byte, rtcpAddr *net.UDPAddr, rtpAddr *net.UDPAddr) {
+	wire := pkt
+	if tok != 0 {
+		wire = wrapZaloRelayPacket(rtcpType, tok, pkt)
+	}
+	_, _ = m.rtpConn.WriteToUDP(wire, rtcpAddr)
+	if rtpAddr.String() != rtcpAddr.String() {
+		_, _ = m.rtpConn.WriteToUDP(wire, rtpAddr)
+	}
+	m.rtcpTxPkts.Add(1)
+}
+
+func wrapZaloRelayPacket(typeByte uint8, token uint32, inner []byte) []byte {
+	wire := make([]byte, 5+len(inner))
+	wire[0] = typeByte
+	binary.LittleEndian.PutUint32(wire[1:5], token)
+	copy(wire[5:], inner)
+	return wire
+}
+
+func buildRTPPacket(pt uint8, marker bool, seq uint16, ts uint32, ssrc uint32, payload []byte) []byte {
+	p := make([]byte, 12+len(payload))
+	p[0] = 0x80
+	if marker {
+		p[1] = 0x80 | pt
+	} else {
+		p[1] = pt
+	}
+	binary.BigEndian.PutUint16(p[2:4], seq)
+	binary.BigEndian.PutUint32(p[4:8], ts)
+	binary.BigEndian.PutUint32(p[8:12], ssrc)
+	copy(p[12:], payload)
+	return p
+}
+
+type zaloVideoPayload struct {
+	pt      uint8
+	payload []byte
+}
+
+func packetizeZaloAU(au []byte, maxPayload int) []zaloVideoPayload {
+	if len(au) == 0 {
+		return nil
+	}
+	pt := uint8(videoPT)
+	if auHasIDR(au) {
+		pt = videoPTFrag
+	}
+	if len(au) <= maxPayload || maxPayload < 3 {
+		return []zaloVideoPayload{{pt: pt, payload: append([]byte(nil), au...)}}
+	}
+	bodyMax := maxPayload - 2
+	parts := (len(au) + bodyMax - 1) / bodyMax
+	chunk := (len(au) + parts - 1) / parts
+	n := (len(au) + chunk - 1) / chunk
+	out := make([]zaloVideoPayload, 0, n)
+	for i := 0; i < n; i++ {
+		start := i * chunk
+		end := start + chunk
+		if end > len(au) {
+			end = len(au)
+		}
+		var flags uint8
+		if i == 0 {
+			flags |= 0x80
+		}
+		if i+1 == n {
+			flags |= 0x40
+		}
+		frag := make([]byte, 2+(end-start))
+		frag[0] = zaloFragIndicator
+		frag[1] = flags
+		copy(frag[2:], au[start:end])
+		out = append(out, zaloVideoPayload{pt: pt, payload: frag})
+	}
+	return out
+}
+
+func buildAnnexBAU(nals ...[]byte) []byte {
+	var out []byte
+	for _, n := range nals {
+		out = append(out, 0x00, 0x00, 0x00, 0x01)
+		out = append(out, n...)
+	}
+	return out
+}
+
+func auHasIDR(au []byte) bool {
+	return auHasNALType(au, 5)
+}
+
+func auHasNALType(au []byte, target uint8) bool {
+	for i := 0; i+3 < len(au); {
+		if au[i] == 0 && au[i+1] == 0 && au[i+2] == 1 {
+			if (au[i+3] & 0x1F) == target {
+				return true
+			}
+			i += 3
+		} else {
+			i++
+		}
+	}
+	return false
+}
+
+func findAUDDelimiter(buf []byte, startFrom int) int {
+	if len(buf) < startFrom+6 {
+		return -1
+	}
+	for i := startFrom; i <= len(buf)-6; i++ {
+		if buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 1 && (buf[i+4]&0x1F) == 9 {
+			return i
+		}
+	}
+	return -1
+}
+
+func stripLeadingAUD(au []byte) []byte {
+	if len(au) >= 6 && au[0] == 0 && au[1] == 0 && au[2] == 0 && au[3] == 1 && (au[4]&0x1F) == 9 {
+		return normalizeAnnexBAU4Byte(au[6:])
+	}
+	return normalizeAnnexBAU4Byte(au)
+}
+
+func normalizeAnnexBAU4Byte(au []byte) []byte {
+	type nalRange struct {
+		s int
+		e int
+	}
+	var ranges []nalRange
+	curStart := -1
+	for i := 0; i+3 <= len(au); {
+		scLen := 0
+		if i+4 <= len(au) && au[i] == 0 && au[i+1] == 0 && au[i+2] == 0 && au[i+3] == 1 {
+			scLen = 4
+		} else if au[i] == 0 && au[i+1] == 0 && au[i+2] == 1 {
+			scLen = 3
+		}
+		if scLen > 0 {
+			if curStart >= 0 && i > curStart {
+				ranges = append(ranges, nalRange{s: curStart, e: i})
+			}
+			curStart = i + scLen
+			i += scLen
+		} else {
+			i++
+		}
+	}
+	if curStart >= 0 && len(au) > curStart {
+		ranges = append(ranges, nalRange{s: curStart, e: len(au)})
+	}
+	if len(ranges) == 0 {
+		return append([]byte(nil), au...)
+	}
+	out := make([]byte, 0, len(au)+len(ranges)*2)
+	for _, r := range ranges {
+		nal := au[r.s:r.e]
+		if len(nal) == 0 {
+			continue
+		}
+		nalType := nal[0] & 0x1F
+		if nalType == 6 || nalType == 9 {
+			continue
+		}
+		out = append(out, 0x00, 0x00, 0x00, 0x01)
+		out = append(out, nal...)
+	}
+	return out
+}
+
+func readOggOpusPackets(r io.Reader, onPacket func([]byte) bool) error {
+	var hdr [27]byte
+	var segTable [255]byte
+	var curPkt []byte
+	for {
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return err
+		}
+		if string(hdr[0:4]) != "OggS" {
+			return errors.New("zalo: invalid ogg page sync")
+		}
+		nSegs := int(hdr[26])
+		if nSegs > 0 {
+			if _, err := io.ReadFull(r, segTable[:nSegs]); err != nil {
+				return err
+			}
+		}
+		totalBytes := 0
+		for i := 0; i < nSegs; i++ {
+			totalBytes += int(segTable[i])
+		}
+		pageData := make([]byte, totalBytes)
+		if _, err := io.ReadFull(r, pageData); err != nil {
+			return err
+		}
+		offset := 0
+		for i := 0; i < nSegs; i++ {
+			segLen := int(segTable[i])
+			curPkt = append(curPkt, pageData[offset:offset+segLen]...)
+			offset += segLen
+			if segLen < 255 {
+				if len(curPkt) > 0 && !bytes.HasPrefix(curPkt, []byte("OpusHead")) && !bytes.HasPrefix(curPkt, []byte("OpusTags")) {
+					pktCopy := append([]byte(nil), curPkt...)
+					if !onPacket(pktCopy) {
+						return nil
+					}
+				}
+				curPkt = curPkt[:0]
+			}
+		}
+	}
+}
+
+func writeZRTPCommonHeader(buf []byte, payloadType uint8, seqOrTS uint32, ssrcOrSeq uint32, fromID uint32, callOrMagic uint32, cmd uint16, subCmd uint8) {
+	buf[0] = 0x01
+	buf[1] = payloadType
+	binary.LittleEndian.PutUint32(buf[2:6], seqOrTS)
+	binary.LittleEndian.PutUint32(buf[6:10], ssrcOrSeq)
+	binary.LittleEndian.PutUint32(buf[10:14], fromID)
+	binary.LittleEndian.PutUint32(buf[14:18], callOrMagic)
+	binary.LittleEndian.PutUint16(buf[18:20], cmd)
+	buf[20] = subCmd
+}
+
+func buildZRTPInitPacket(isCaller bool, fromUID uint32, partnerUID uint32, callID uint32, subCmd uint8, sessID string) []byte {
+	cmd := uint16(0x000C)
+	if isCaller {
+		cmd = 0x000B
+	}
+	sessBytes := []byte(sessID)
+	buf := make([]byte, 21+10+len(sessBytes))
+	writeZRTPCommonHeader(buf[:21], 0x7E, 0, 0, fromUID, 0, cmd, subCmd)
+	binary.LittleEndian.PutUint32(buf[21:25], callID)
+	binary.LittleEndian.PutUint32(buf[25:29], partnerUID)
+	binary.LittleEndian.PutUint16(buf[29:31], uint16(len(sessBytes)))
+	copy(buf[31:], sessBytes)
+	return buf
+}
+
+func buildZRTPEchoPacket(seq uint32, tsStr string) []byte {
+	tsBytes := []byte(tsStr)
+	buf := make([]byte, 21+2+len(tsBytes))
+	writeZRTPCommonHeader(buf[:21], 0x01, 0, seq, 0x003E9765, 0x012F833C, 0x0005, 0x00)
+	binary.LittleEndian.PutUint16(buf[21:23], uint16(len(tsBytes)))
+	copy(buf[23:], tsBytes)
+	return buf
+}
+
+func buildZRTPPingPacket(fromUID uint32, callOrToken uint32, sessID string) []byte {
+	sessBytes := []byte(sessID)
+	buf := make([]byte, 21+2+len(sessBytes))
+	writeZRTPCommonHeader(buf[:21], 0x01, 0, 0, fromUID, callOrToken, 0x0002, 0x01)
+	binary.LittleEndian.PutUint16(buf[21:23], uint16(len(sessBytes)))
+	copy(buf[23:], sessBytes)
+	return buf
+}
+
+func buildZRTPEndPacket(fromUID uint32, callID uint32, sessID string) []byte {
+	sessBytes := []byte(sessID)
+	buf := make([]byte, 21+4+len(sessBytes))
+	writeZRTPCommonHeader(buf[:21], 0x01, 0, 0, fromUID, callID, 0x0020, 0x09)
+	binary.LittleEndian.PutUint32(buf[21:25], uint32(len(sessBytes)))
+	copy(buf[25:], sessBytes)
+	return buf
+}
+
+func buildZRTPIncallNegotiatePacket(callID uint32, relayToken uint32, negoSeq uint32) []byte {
+	body := make([]byte, 11)
+	binary.BigEndian.PutUint32(body[0:4], negoSeq)
+	body[4] = 2
+	copy(body[5:9], []byte{0x0B, 0x02, 0xD0, 0x1E})
+	copy(body[9:11], []byte{0x29, 0x01})
+
+	pkt := make([]byte, 25+len(body))
+	writeZRTPCommonHeader(pkt[:21], 0x01, negoSeq, 0, callID, relayToken, 0x0020, 0x14)
+	binary.LittleEndian.PutUint32(pkt[21:25], uint32(len(body)))
+	copy(pkt[25:], body)
+	return pkt
+}
+
+func parseZRTPInitResponse(buf []byte) (int32, uint32, uint32, string, int, bool) {
+	if len(buf) < 25 || (buf[0] != 0x01 && buf[0] != 0x02) || (buf[1] != 0x7E && buf[1] != 0x7F) {
+		return 0, 0, 0, "", 0, false
+	}
+	cmd := binary.LittleEndian.Uint16(buf[18:20])
+	if cmd != 0x000B && cmd != 0x000C {
+		return 0, 0, 0, "", 0, false
+	}
+	res := int32(binary.LittleEndian.Uint32(buf[21:25]))
+	if res != 0 || len(buf) < 33 {
+		return res, 0, 0, "", 0, true
+	}
+	retCallID := binary.LittleEndian.Uint32(buf[25:29])
+	token := binary.LittleEndian.Uint32(buf[29:33])
+	var pubIP string
+	var pubPort int
+	if len(buf) >= 35 {
+		addrLen := int(binary.LittleEndian.Uint16(buf[33:35]))
+		if addrLen > 0 && len(buf) >= 35+addrLen {
+			raw := strings.TrimSpace(string(buf[35 : 35+addrLen]))
+			sep := strings.LastIndexByte(raw, '|')
+			if sep < 0 {
+				sep = strings.LastIndexByte(raw, ':')
+			}
+			if sep > 0 {
+				if p, err := strconv.Atoi(strings.TrimSpace(raw[sep+1:])); err == nil && p > 0 {
+					pubIP = strings.TrimSpace(raw[:sep])
+					pubPort = p
+				}
+			}
+		}
+	}
+	return res, retCallID, token, pubIP, pubPort, true
+}
+
+func unwrapZaloRelayRTP(pkt []byte) []byte {
+	if len(pkt) < 12 {
+		return nil
+	}
+	var inner []byte
+	switch pkt[0] {
+	case 0x04, 0x07, 0x0E:
+		inner = pkt[1:]
+	case 0x03, 0x05, 0x0D, 0x0F:
+		if len(pkt) > 5 {
+			inner = pkt[5:]
+		}
+	case 0x7F:
+		if len(pkt) > 9 {
+			cmd := binary.LittleEndian.Uint16(pkt[7:9])
+			if cmd >= 6 && cmd <= 10 {
+				inner = pkt[9:]
+			}
+		}
+	case 0x02:
+		if len(pkt) > 25 && binary.LittleEndian.Uint16(pkt[18:20]) == 0x0032 {
+			inner = pkt[25:]
+		}
+	default:
+		if (pkt[0] & 0xC0) == 0x80 {
+			inner = pkt
+		}
+	}
+	if len(inner) >= 12 && (inner[0]&0xC0) == 0x80 {
+		return inner
+	}
+	return nil
+}
+
+func ntpNow() [2]uint32 {
+	now := time.Now()
+	secs := uint32(uint64(now.Unix()) + 2_208_988_800)
+	frac := uint32((uint64(now.Nanosecond()) << 32) / 1_000_000_000)
+	return [2]uint32{secs, frac}
+}
+
+func buildSenderReport(ssrc uint32, ntp [2]uint32, rtpTS uint32, packets uint32, octets uint32, block []byte) []byte {
+	rc := uint8(0)
+	if len(block) == 24 {
+		rc = 1
+	}
+	words := uint16(6 + 6*uint16(rc))
+	p := make([]byte, 28, 28+len(block))
+	p[0] = 0x80 | rc
+	p[1] = 200
+	binary.BigEndian.PutUint16(p[2:4], words)
+	binary.BigEndian.PutUint32(p[4:8], ssrc)
+	binary.BigEndian.PutUint32(p[8:12], ntp[0])
+	binary.BigEndian.PutUint32(p[12:16], ntp[1])
+	binary.BigEndian.PutUint32(p[16:20], rtpTS)
+	binary.BigEndian.PutUint32(p[20:24], packets)
+	binary.BigEndian.PutUint32(p[24:28], octets)
+	if len(block) == 24 {
+		p = append(p, block...)
+	}
+	return p
+}
+
+func buildSDESEmpty(ssrc uint32) []byte {
+	p := make([]byte, 12)
+	p[0] = 0x81
+	p[1] = 202
+	p[2] = 0
+	p[3] = 2
+	binary.BigEndian.PutUint32(p[4:8], ssrc)
+	return p
+}
+
+func buildREMB(senderSSRC uint32, mediaSSRC uint32, bitrateBps uint32) []byte {
+	var exp uint8
+	mantissa := bitrateBps
+	for mantissa > 0x3FFFF && exp < 63 {
+		mantissa >>= 1
+		exp++
+	}
+	p := make([]byte, 24)
+	p[0] = 0x8F
+	p[1] = 206
+	p[2] = 0
+	p[3] = 5
+	binary.BigEndian.PutUint32(p[4:8], senderSSRC)
+	copy(p[12:16], []byte("REMB"))
+	p[16] = 1
+	p[17] = (exp << 2) | uint8((mantissa>>16)&0x03)
+	binary.BigEndian.PutUint16(p[18:20], uint16(mantissa))
+	binary.BigEndian.PutUint32(p[20:24], mediaSSRC)
+	return p
+}
+
+func srMiddleNTP(rtcp []byte) (uint32, bool) {
+	for i := 0; i+4 <= len(rtcp); {
+		if (rtcp[i] & 0xC0) != 0x80 {
+			return 0, false
+		}
+		words := int(binary.BigEndian.Uint16(rtcp[i+2 : i+4]))
+		if rtcp[i+1] == 200 && i+14 <= len(rtcp) {
+			return binary.BigEndian.Uint32(rtcp[i+10 : i+14]), true
+		}
+		i += (words + 1) * 4
+	}
+	return 0, false
+}
+
+func rtcpRequestsKeyframe(rtcp []byte) bool {
+	for i := 0; i+4 <= len(rtcp); {
+		if (rtcp[i] & 0xC0) != 0x80 {
+			return false
+		}
+		fmtCode := rtcp[i] & 0x1F
+		pt := rtcp[i+1]
+		words := int(binary.BigEndian.Uint16(rtcp[i+2 : i+4]))
+		if pt == 206 && (fmtCode == 1 || fmtCode == 4) {
+			return true
+		}
+		i += (words + 1) * 4
+	}
+	return false
+}
+
+func collectRelayServers(payload map[string]any) []zrtpRelayServer {
+	var out []zrtpRelayServer
+	servers, _ := payload["servers"].([]any)
+	if len(servers) == 0 {
+		if cs, ok := payload["callSetting"].(map[string]any); ok {
+			servers, _ = cs["servers"].([]any)
+		}
+	}
+	for _, rawSrv := range servers {
+		srv, ok := rawSrv.(map[string]any)
+		if !ok {
+			continue
+		}
+		rtp := mapStr(srv, "rtpaddr", "rtp")
+		rtcp := mapStr(srv, "rtcpaddr", "rtcp")
+		if rtcp == "" {
+			rtcp = rtp
+		}
+		if rtp == "" {
+			continue
+		}
+		dup := false
+		for _, ex := range out {
+			if ex.RTP == rtp {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, zrtpRelayServer{
+				RTP:      rtp,
+				RTCP:     rtcp,
+				RTPIPv6:  mapStr(srv, "rtpIPv6"),
+				RTCPIPv6: mapStr(srv, "rtcpIPv6"),
+				TPType:   mapInt(srv, "tpType"),
+			})
+		}
+	}
+	if len(out) == 0 {
+		topRTP := mapStr(payload, "rtpIP", "rtpAddress", "rtpSerIp")
+		topRTCP := mapStr(payload, "rtcpIP", "rtcpAddress")
+		if topRTCP == "" {
+			topRTCP = topRTP
+		}
+		if topRTP != "" {
+			out = append(out, zrtpRelayServer{RTP: topRTP, RTCP: topRTCP})
+		}
+	}
+	return out
+}
+
+func buildPureGoInviteFields(resp401 map[string]any, isVideo bool, probe *zrtpProbeResult) (string, string, string, string, string) {
+	servers := collectRelayServers(resp401)
+	var chosen zrtpRelayServer
+	if len(servers) > 0 {
+		chosen = servers[0]
+		if probe != nil && probe.SelectedRTP != "" {
+			for _, s := range servers {
+				if s.RTP == probe.SelectedRTP {
+					chosen = s
+					break
+				}
+			}
+		}
+	}
+	rtpIP := chosen.RTP
+	if rtpIP == "" && probe != nil {
+		rtpIP = probe.SelectedRTP
+	}
+	if rtpIP == "" {
+		rtpIP = mapStr(resp401, "rtpIP", "rtpSerIp", "rtpAddress")
+	}
+	rtcpIP := chosen.RTCP
+	if rtcpIP == "" {
+		rtcpIP = mapStr(resp401, "rtcpIP", "rtcpAddress")
+	}
+	if rtcpIP == "" {
+		rtcpIP = rtpIP
+	}
+	sessID := mapStr(resp401, "sessId", "session")
+	if sessID == "" {
+		if cs, ok := resp401["callSetting"].(map[string]any); ok {
+			sessID = mapStr(cs, "session", "sessId")
+		}
+	}
+
+	localPort := 60020
+	if probe != nil && probe.LocalPort > 0 {
+		localPort = probe.LocalPort
+	}
+	localIP := detectLocalIPv4()
+	p2pEntries := []map[string]any{
+		{
+			"ip":   localIP,
+			"port": localPort,
+			"type": 0,
+		},
+	}
+	if probe != nil && probe.PublicIP != "" && probe.PublicPort > 0 && probe.PublicIP != localIP {
+		p2pEntries = append(p2pEntries, map[string]any{
+			"ip":   probe.PublicIP,
+			"port": probe.PublicPort,
+			"type": 1,
+		})
+	}
+
+	serverResult := make([]map[string]any, 0, len(servers))
+	serverAddr := make([]map[string]any, 0, len(servers))
+	for _, srv := range servers {
+		recv := 14
+		rtt := 25
+		if probe != nil {
+			if st, ok := probe.EchoStats[srv.RTP]; ok && st[0] > 0 {
+				recv = st[0]
+				rtt = st[1]
+			}
+		}
+		serverResult = append(serverResult, map[string]any{
+			"recv":     recv,
+			"rtcp":     srv.RTCP,
+			"rtcpIPv6": srv.RTCPIPv6,
+			"rtp":      srv.RTP,
+			"rtpIPv6":  srv.RTPIPv6,
+			"rtt":      rtt,
+			"spTcp":    1,
+			"tpType":   srv.TPType,
+		})
+		serverAddr = append(serverAddr, map[string]any{
+			"rtcp":     srv.RTCP,
+			"rtcpIPv6": srv.RTCPIPv6,
+			"rtp":      srv.RTP,
+			"rtpIPv6":  srv.RTPIPv6,
+			"tpType":   srv.TPType,
+		})
+	}
+	if len(serverAddr) == 0 && rtpIP != "" {
+		serverAddr = append(serverAddr, map[string]any{
+			"rtcp":     rtcpIP,
+			"rtcpIPv6": "",
+			"rtp":      rtpIP,
+			"rtpIPv6":  "",
+			"tpType":   0,
+		})
+	}
+
+	callTypeVal := 0
+	if isVideo {
+		callTypeVal = 1
+	}
+	extendObj := map[string]any{
+		"callType":          callTypeVal,
+		"fecTP":             0,
+		"gccAudio":          1,
+		"gccEarlyCall":      0,
+		"gccMode":           1,
+		"gccSVLR":           1,
+		"maxFT":             60,
+		"newZrtc":           1,
+		"numServers":        len(serverResult),
+		"p2p":               p2pEntries,
+		"packetMode":        2,
+		"platform":          2,
+		"sP2P":              0,
+		"serverAddr":        serverAddr,
+		"serverResult":      serverResult,
+		"spTcp":             1,
+		"srtcp":             0,
+		"srtpMode":          0,
+		"supportCallBusy":   1,
+		"supportHevcDecode": 1,
+		"tpType":            0,
+		"video": map[string]any{
+			"codec": []map[string]any{
+				{
+					"name":    "h264",
+					"payload": 97,
+				},
+			},
+		},
+	}
+	extBytes, _ := json.Marshal(extendObj)
+	codecStr := "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]\n"
+	extendStr := string(extBytes) + "\n"
+	return rtpIP, rtcpIP, sessID, codecStr, extendStr
+}
+
+func detectLocalIPv4() string {
+	conn, err := net.Dial("udp4", "8.8.8.8:80")
+	if err == nil {
+		defer conn.Close()
+		if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil {
+			return ua.IP.String()
+		}
+	}
+	return "127.0.0.1"
+}
+
+func generateCallSession() string {
+	b := make([]byte, 115)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func uidStrToU32(uid string) uint32 {
+	u, err := strconv.ParseUint(strings.TrimSpace(uid), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return uint32(u)
+}
+
+func resolveFromUID32(c *Client, resp401 map[string]any) uint32 {
+	if v := mapUint32(resp401, "fromId", "callerId"); v != 0 {
+		return v
+	}
+	if c != nil && c.jar != nil {
+		sek := c.jar.ZPWSek()
+		parts := strings.Split(sek, ".")
+		if len(parts) >= 2 {
+			if u, err := strconv.ParseUint(parts[1], 10, 32); err == nil && u > 0 {
+				return uint32(u)
+			}
+		}
+	}
+	return uidStrToU32(c.SelfID().String())
+}
+
+func resolvePartnerUID32(calleeID string, resp401 map[string]any) uint32 {
+	if v := mapUint32(resp401, "toId", "calleeId"); v != 0 {
+		return v
+	}
+	return uidStrToU32(calleeID)
+}
+
+func unwrapCallDataMap(raw json.RawMessage) map[string]any {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			_ = json.Unmarshal([]byte(strings.TrimSpace(s)), &m)
+		}
+	}
+	if m == nil {
+		return map[string]any{}
+	}
+	if inner, ok := m["data"].(map[string]any); ok {
+		return inner
+	}
+	if innerStr, ok := m["data"].(string); ok && strings.HasPrefix(strings.TrimSpace(innerStr), "{") {
+		var inner map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(innerStr)), &inner) == nil {
+			return inner
+		}
+	}
+	return m
+}
+
+func parseSignalMediaParams(dataMap map[string]any) map[string]any {
+	raw, ok := dataMap["params"].(string)
+	if !ok {
+		return nil
+	}
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "{") {
+		return nil
+	}
+	var out map[string]any
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func mapStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		case float64:
+			return strconv.FormatInt(int64(v), 10)
+		case json.Number:
+			return v.String()
+		}
+	}
+	return ""
+}
+
+func mapInt(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case float64:
+			return int(v)
+		case int:
+			return v
+		case int64:
+			return int(v)
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func mapUint32(m map[string]any, keys ...string) uint32 {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case float64:
+			if v > 0 {
+				return uint32(uint64(v))
+			}
+		case string:
+			if u, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil && u > 0 {
+				return uint32(u)
+			}
+		}
+	}
+	return 0
+}
+
+func buildAudioRTPPacket(pt uint8, seq uint16, ts uint32, ssrc uint32, counter uint16, payload []byte) []byte {
+	p := make([]byte, 20+len(payload))
+	p[0] = 0x90
+	p[1] = pt
+	if seq == 0 {
+		p[1] |= 0x80
+	}
+	binary.BigEndian.PutUint16(p[2:4], seq)
+	binary.BigEndian.PutUint32(p[4:8], ts)
+	binary.BigEndian.PutUint32(p[8:12], ssrc)
+	p[12] = 0xBE
+	p[13] = 0xDE
+	p[14] = 0x00
+	p[15] = 0x01
+	p[16] = 0x51
+	binary.BigEndian.PutUint16(p[17:19], counter)
+	p[19] = 0x00
+	copy(p[20:], payload)
+	return p
+}

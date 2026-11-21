@@ -1,0 +1,967 @@
+package zalo
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"github.com/kami2k1/zalo-api/internal/endpoints"
+	"github.com/kami2k1/zalo-api/internal/httpclient"
+	"github.com/kami2k1/zalo-api/model"
+)
+
+var lastClientIDMillis atomic.Int64
+
+func nextClientID() int64 {
+	now := time.Now().UnixMilli()
+	for {
+		prev := lastClientIDMillis.Load()
+		next := now
+		if next <= prev {
+			next = prev + 1
+		}
+		if lastClientIDMillis.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func resolveClientID(raw string) (any, string) {
+	if raw == "" {
+		id := nextClientID()
+		return id, strconv.FormatInt(id, 10)
+	}
+	if id, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return id, raw
+	}
+	return raw, raw
+}
+
+func reactionTypeForIcon(icon model.ReactionIcon, explicit int) int {
+	if explicit != 0 {
+		return explicit
+	}
+	switch icon {
+	case model.ReactHaha:
+		return 0
+	case model.ReactCry:
+		return 2
+	case model.ReactLike:
+		return 3
+	case model.ReactHeart:
+		return 5
+	case model.ReactAngry:
+		return 20
+	case model.ReactWow:
+		return 32
+	default:
+		return 0
+	}
+}
+
+func parseCliMsgIDInt(raw string) any {
+	if id, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return id
+	}
+	return raw
+}
+
+type SendTextReq struct {
+	ToUID        model.ID
+	Text         string
+	Styles       []model.StyleSpan
+	Urgency      model.Urgency
+	TTL          int64
+	ClientID     string
+	TextProperty string
+}
+
+type SendQuoteReq struct {
+	ToUID    model.ID
+	Text     string
+	Quote    model.QuoteRef
+	TTL      int64
+	ClientID string
+}
+
+type SendLinkReq struct {
+	ToUID       model.ID
+	Text        string
+	URL         string
+	Title       string
+	Description string
+	Source      string
+	Thumbnail   string
+	Media       any
+	TTL         int64
+	ClientID    string
+}
+
+type SendStickerReq struct {
+	ToUID     model.ID
+	StickerID int
+	CateID    int
+	Type      int
+	ZSource   int
+	TTL       int64
+	ClientID  string
+}
+
+type SendGIFReq struct {
+	ToUID    model.ID
+	ThumbURL string
+	HDURL    string
+	SmallURL string
+	Width    int
+	Height   int
+	Type     int
+	ZSource  int
+	TTL      int64
+	ClientID string
+}
+
+type SendContactReq struct {
+	ToUID      model.ID
+	ContactUID model.ID
+	Phone      string
+	QRCodeURL  string
+	TTL        int64
+	ClientID   string
+}
+
+type ForwardReq struct {
+	ToUID    model.ID
+	ToUIDs   []any
+	MsgType  int
+	MsgInfo  string
+	TTL      int64
+	ClientID string
+}
+
+type MultiForwardReq struct {
+	ToUIDs   []any
+	MsgType  string
+	MsgInfo  string
+	MsgInfos string
+	TTL      int64
+}
+
+type UndoReq struct {
+	ToUID    model.ID
+	MsgID    model.ID
+	CliMsgID string
+	ClientID int64
+}
+
+type MultiUndoReq struct {
+	ToUID    model.ID
+	Msgs     any
+	ClientID int64
+}
+
+type DeleteMsgReq struct {
+	ToUID    model.ID
+	MsgID    model.ID
+	CliMsgID string
+	OnlyMe   int
+}
+
+type ReceiptReq struct {
+	MsgInfos any
+}
+
+type ReactReq struct {
+	ToUID    model.ID
+	MsgID    model.ID
+	CliMsgID string
+	MsgType  int
+	Icon     model.ReactionIcon
+	RType    int
+	Source   int
+	TTL      int
+	ClientID int64
+}
+
+type ReactReceiptReq struct {
+	SenderID   model.ID
+	ReactInfos any
+}
+
+type LastSeenReactReq struct {
+	ReactInfos any
+}
+
+type MessageService struct {
+	client *Client
+}
+
+func (s *MessageService) resolveTargetUID(toUID model.ID) string {
+	if s != nil && s.client != nil {
+		if toUID == "0" || toUID == s.client.SelfID() {
+			if send2Me := s.client.SendToMeID(); !send2Me.IsEmpty() {
+				return send2Me.String()
+			}
+		}
+	}
+	return toUID.String()
+}
+
+type requestPayload map[string]any
+
+func (s *MessageService) SendText(ctx context.Context, req SendTextReq) (*model.SendResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if req.ToUID.IsEmpty() || req.Text == "" {
+		return nil, errors.New("zalo: recipient and text are required")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	cidVal, cidStr := resolveClientID(req.ClientID)
+	payload := requestPayload{
+		"message":  req.Text,
+		"clientId": cidVal,
+		"imei":     imei,
+		"toid":     s.resolveTargetUID(req.ToUID),
+		"ttl":      req.TTL,
+	}
+	if req.Urgency != model.UrgencyNormal {
+		payload["metaData"] = map[string]any{"urgency": int(req.Urgency)}
+	}
+	if len(req.Styles) > 0 {
+		encoded, err := json.Marshal(map[string]any{"styles": req.Styles, "ver": 0})
+		if err != nil {
+			return nil, err
+		}
+		payload["textProperties"] = string(encoded)
+	} else if req.TextProperty != "" {
+		payload["textProperties"] = req.TextProperty
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/sms", 11151, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11151); err != nil {
+		return nil, err
+	}
+	return decodeSendResult(env.Data, cidStr)
+}
+
+func (s *MessageService) Quote(ctx context.Context, req SendQuoteReq) (*model.SendResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if req.ToUID.IsEmpty() || req.Quote.MsgID.IsEmpty() {
+		return nil, errors.New("zalo: recipient and quoted message ID are required")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	cidVal, cidStr := resolveClientID(req.ClientID)
+	qOwner := req.Quote.OwnerUID
+	if qOwner.IsEmpty() || qOwner == "0" {
+		qOwner = s.client.SelfID()
+	}
+	qType := req.Quote.CliMsgType
+	if qType == 0 {
+		qType = 1
+	}
+	qTs := req.Quote.Timestamp
+	if qTs == 0 {
+		qTs = time.Now().UnixMilli()
+	}
+	payload := requestPayload{
+		"toid":      s.resolveTargetUID(req.ToUID),
+		"message":   req.Text,
+		"clientId":  cidVal,
+		"qmsgOwner": qOwner.String(),
+		"qmsgId":    req.Quote.MsgID.String(),
+		"qmsgCliId": req.Quote.CliMsgID,
+		"qmsgType":  qType,
+		"qmsgTs":    qTs,
+		"qmsg":      req.Quote.Text,
+		"imei":      imei,
+		"qmsgTTL":   req.Quote.TTL,
+		"ttl":       req.TTL,
+	}
+	if req.Quote.AttachJSON != "" {
+		payload["qmsgAttach"] = req.Quote.AttachJSON
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/quote", 11771, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11771); err != nil {
+		return nil, err
+	}
+	return decodeSendResult(env.Data, cidStr)
+}
+
+func (s *MessageService) SendLink(ctx context.Context, req SendLinkReq) (*model.SendResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if req.ToUID.IsEmpty() || req.URL == "" {
+		return nil, errors.New("zalo: recipient and URL are required")
+	}
+	imei, _, language, _ := s.client.http.Identity()
+	if language == "" {
+		language = "vi"
+	}
+	var media any = req.Media
+	if object, ok := req.Media.(map[string]any); ok {
+		encoded, err := json.Marshal(object)
+		if err != nil {
+			return nil, err
+		}
+		media = string(encoded)
+	}
+	msgText := req.Text
+	if msgText == "" {
+		msgText = req.URL
+	}
+	title := req.Title
+	if title == "" {
+		title = req.URL
+	}
+	cidVal, cidStr := resolveClientID(req.ClientID)
+	payload := requestPayload{
+		"msg": msgText, "href": req.URL, "src": req.Source, "title": title,
+		"desc": req.Description, "language": language, "thumb": req.Thumbnail,
+		"type": 0, "media": media, "toId": s.resolveTargetUID(req.ToUID), "imei": imei, "mentionInfo": "",
+		"clientId": cidVal, "ttl": req.TTL,
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/link", 11286, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11286); err != nil {
+		return nil, err
+	}
+	return decodeSendResult(env.Data, cidStr)
+}
+
+func (s *MessageService) ParseLink(ctx context.Context, rawURL string) (*model.LinkCard, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if rawURL == "" {
+		return nil, errors.New("zalo: link URL is required")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	payload := requestPayload{"link": rawURL, "version": 1, "imei": imei}
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFile, "/api/message/parselink", 11285, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11285); err != nil {
+		return nil, err
+	}
+	data, err := responseData(env.Data)
+	if err != nil {
+		return nil, err
+	}
+	var card model.LinkCard
+	if err := json.Unmarshal(data, &card); err != nil {
+		return nil, fmt.Errorf("zalo: decode link card: %w", err)
+	}
+	return &card, nil
+}
+
+func (s *MessageService) RenewLink(ctx context.Context, rawURL string) (*model.LinkCard, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if rawURL == "" {
+		return nil, errors.New("zalo: link URL is required")
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFile, "/api/message/renewlink", 12094, requestPayload{"link": rawURL}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12094); err != nil {
+		return nil, err
+	}
+	data, err := responseData(env.Data)
+	if err != nil {
+		return nil, err
+	}
+	var card model.LinkCard
+	if err := json.Unmarshal(data, &card); err != nil {
+		return nil, fmt.Errorf("zalo: decode renewed link card: %w", err)
+	}
+	return &card, nil
+}
+
+func (s *MessageService) ScanURL(ctx context.Context, rawURL string) (*model.URLSafety, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if rawURL == "" {
+		return nil, errors.New("zalo: URL is required")
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFile, "/api/message/scanurl", 12400, requestPayload{"url": rawURL}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12400); err != nil {
+		return nil, err
+	}
+	data, err := responseData(env.Data)
+	if err != nil {
+		return nil, err
+	}
+	var safety model.URLSafety
+	if err := json.Unmarshal(data, &safety); err != nil {
+		return nil, fmt.Errorf("zalo: decode scanurl response: %w", err)
+	}
+	safety.Raw = append(json.RawMessage(nil), data...)
+	return &safety, nil
+}
+
+func (s *MessageService) SendSticker(ctx context.Context, req SendStickerReq) (*model.SendResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if req.ToUID.IsEmpty() || req.StickerID == 0 {
+		return nil, errors.New("zalo: recipient and sticker ID are required")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	zsource := req.ZSource
+	if zsource == 0 {
+		zsource = 101
+	}
+	cidVal, cidStr := resolveClientID(req.ClientID)
+	payload := requestPayload{
+		"toid": s.resolveTargetUID(req.ToUID), "stickerId": req.StickerID, "cateId": req.CateID,
+		"type": req.Type, "clientId": cidVal, "imei": imei, "zsource": zsource, "ttl": req.TTL,
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/sticker", 11154, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11154); err != nil {
+		return nil, err
+	}
+	return decodeSendResult(env.Data, cidStr)
+}
+
+func (s *MessageService) SendGIF(ctx context.Context, req SendGIFReq) (*model.SendResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if req.ToUID.IsEmpty() || req.HDURL == "" {
+		return nil, errors.New("zalo: recipient and GIF URL are required")
+	}
+	tp := req.Type
+	if tp == 0 {
+		tp = 1
+	}
+	cidVal, cidStr := resolveClientID(req.ClientID)
+	payload := requestPayload{
+		"toid": s.resolveTargetUID(req.ToUID), "toId": s.resolveTargetUID(req.ToUID), "clientId": cidVal, "thumb": req.ThumbURL,
+		"href": req.HDURL, "hd": req.HDURL, "small": req.SmallURL, "width": req.Width,
+		"height": req.Height, "msg": "", "src": req.ZSource, "zsource": req.ZSource, "type": tp, "ttl": req.TTL,
+	}
+	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainFile, "/api/message/gif", payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11292); err != nil {
+		return nil, err
+	}
+	return decodeSendResult(env.Data, cidStr)
+}
+
+func (s *MessageService) SendContact(ctx context.Context, req SendContactReq) (*model.SendResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if req.ToUID.IsEmpty() || req.ContactUID.IsEmpty() {
+		return nil, errors.New("zalo: recipient and contact UID are required")
+	}
+	cidVal, cidStr := resolveClientID(req.ClientID)
+	payload := requestPayload{
+		"toId": s.resolveTargetUID(req.ToUID), "contactId": req.ContactUID.String(), "vCard": req.ContactUID.String(), "clientId": cidVal,
+		"ttl": req.TTL, "phone": req.Phone, "qrCodeUrl": req.QRCodeURL,
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/contact", 11774, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11774); err != nil {
+		return nil, err
+	}
+	return decodeSendResult(env.Data, cidStr)
+}
+
+func isMultiForwardMsgInfo(msgInfo string) bool {
+	if msgInfo == "" {
+		return false
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(msgInfo), &m) != nil {
+		return false
+	}
+	for _, mediaKey := range []string{"url", "oriUrl", "voiceUrl", "videoUrl", "href", "contactUid", "lat"} {
+		if _, ok := m[mediaKey]; ok {
+			return false
+		}
+	}
+	for _, multiKey := range []string{"message", "emoId", "link"} {
+		if _, ok := m[multiKey]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func multiForwardMsgType(msgType int, msgInfo string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(msgInfo), &m) == nil {
+		if _, ok := m["emoId"]; ok {
+			return "2"
+		}
+		if _, ok := m["link"]; ok {
+			return "3"
+		}
+	}
+	switch msgType {
+	case 2, 9:
+		return "2"
+	case 3, 10:
+		return "3"
+	default:
+		return "1"
+	}
+}
+
+func (s *MessageService) Forward(ctx context.Context, req ForwardReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	target := req.ToUID
+	if target.IsEmpty() && len(req.ToUIDs) > 0 {
+		target = model.ID(fmt.Sprint(req.ToUIDs[0]))
+	}
+	if req.MsgType == 0 || req.MsgType >= 8 || isMultiForwardMsgInfo(req.MsgInfo) {
+		targets := req.ToUIDs
+		if len(targets) == 0 && !target.IsEmpty() {
+			cidVal, _ := resolveClientID(req.ClientID)
+			targets = []any{map[string]any{
+				"toUid":    s.resolveTargetUID(target),
+				"clientId": cidVal,
+				"ttl":      req.TTL,
+			}}
+		}
+		return s.MultiForward(ctx, MultiForwardReq{
+			ToUIDs:  targets,
+			MsgType: multiForwardMsgType(req.MsgType, req.MsgInfo),
+			MsgInfo: req.MsgInfo,
+			TTL:     req.TTL,
+		})
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	cidVal, _ := resolveClientID(req.ClientID)
+	payload := requestPayload{
+		"toId":     s.resolveTargetUID(target),
+		"msgType":  req.MsgType,
+		"msgInfo":  req.MsgInfo,
+		"clientId": cidVal,
+		"imei":     imei,
+		"ttl":      req.TTL,
+		"zsource":  -1,
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFile, "/api/message/forward", 11199, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11199); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) MultiForward(ctx context.Context, req MultiForwardReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	toIds := make([]any, 0, len(req.ToUIDs))
+	for _, item := range req.ToUIDs {
+		if m, ok := item.(map[string]any); ok {
+			toIds = append(toIds, m)
+			continue
+		}
+		uid := s.resolveTargetUID(model.ID(fmt.Sprint(item)))
+		toIds = append(toIds, map[string]any{
+			"toUid":    uid,
+			"clientId": nextClientID(),
+			"ttl":      req.TTL,
+		})
+	}
+	msgInfo := req.MsgInfo
+	if msgInfo == "" {
+		msgInfo = req.MsgInfos
+	}
+	msgType := req.MsgType
+	if msgType == "" {
+		msgType = "1"
+	}
+	payload := requestPayload{
+		"toIds":    toIds,
+		"imei":     imei,
+		"ttl":      req.TTL,
+		"zsource":  -1,
+		"msgType":  msgType,
+		"totalIds": len(toIds),
+		"msgInfo":  msgInfo,
+	}
+	if req.MsgInfos != "" && req.MsgInfo == "" {
+		payload["msgInfos"] = req.MsgInfos
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFile, "/api/message/mforward", 12440, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12440); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) Undo(ctx context.Context, req UndoReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	cid := req.ClientID
+	if cid == 0 {
+		cid = nextClientID()
+	}
+	payload := requestPayload{
+		"msgId": req.MsgID.String(), "clientId": cid, "cliMsgIdUndo": req.CliMsgID,
+		"toid": s.resolveTargetUID(req.ToUID),
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/undo", 11281, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11281); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) MultiUndo(ctx context.Context, req MultiUndoReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	cid := req.ClientID
+	if cid == 0 {
+		cid = nextClientID()
+	}
+	payload := requestPayload{
+		"msgs": req.Msgs, "toid": s.resolveTargetUID(req.ToUID), "clientId": cid, "imei": imei,
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/multi_undo", 12115, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12115); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) Delete(ctx context.Context, req DeleteMsgReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	payload := requestPayload{
+		"toid": s.resolveTargetUID(req.ToUID), "cliMsgId": req.CliMsgID, "msgs": req.MsgID.String(), "msgId": req.MsgID.String(),
+		"onlyMe": req.OnlyMe, "imei": imei,
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/delete", 11779, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11779); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) DeleteConversation(ctx context.Context, toUID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	converJSON, err := json.Marshal(map[string]any{"ownerId": s.client.SelfID(), "globalMsgId": lastMsgID})
+	if err != nil {
+		return nil, err
+	}
+	payload := requestPayload{
+		"toid": s.resolveTargetUID(toUID), "cliMsgId": lastMsgID, "onlyMe": onlyMe,
+		"imei": imei, "conver": string(converJSON),
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/deleteconver", 11778, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11778); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) MarkDelivered(ctx context.Context, req ReceiptReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/delivered", 11153, requestPayload{"msgInfos": req.MsgInfos}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11153); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) MarkDeliveredV2(ctx context.Context, req ReceiptReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/deliveredv2", 12117, requestPayload{"msgInfos": req.MsgInfos, "imei": imei}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12117); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) MarkSeen(ctx context.Context, req ReceiptReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/seen", 11150, requestPayload{"msgInfos": req.MsgInfos}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 11150); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) MarkSeenV2(ctx context.Context, req ReceiptReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/seenv2", 12118, requestPayload{"msgInfos": req.MsgInfos, "imei": imei}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12118); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) Typing(ctx context.Context, toUID model.ID) error {
+	if s == nil || s.client == nil {
+		return errors.New("zalo: message service is unavailable")
+	}
+	if toUID.IsEmpty() {
+		return errors.New("zalo: recipient is required")
+	}
+	imei, _, _, _ := s.client.http.Identity()
+	env, err := s.client.http.SessionPost(ctx, endpoints.DomainChat, "/api/message/typing", requestPayload{"toid": s.resolveTargetUID(toUID), "destType": 3, "imei": imei}, nil)
+	if err != nil {
+		return err
+	}
+	return checkEnvelope(env, 11144)
+}
+
+func (s *MessageService) GetStatus(ctx context.Context, toUID model.ID, msgID model.ID, cliMsgID string) (*model.MsgStatus, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	paramJSON, err := json.Marshal(map[string]any{
+		"data": []map[string]any{{"tId": s.resolveTargetUID(toUID)}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	payload := requestPayload{"param": string(paramJSON)}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/getStatusMsg", 12016, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12016); err != nil {
+		return nil, err
+	}
+	return &model.MsgStatus{MsgID: msgID, Raw: append(json.RawMessage(nil), env.Data...)}, nil
+}
+
+func (s *MessageService) FetchImportant(ctx context.Context, page int, count int) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if count <= 0 {
+		count = 50
+	}
+	uid := s.client.SelfID().String()
+	payload := requestPayload{"limit": count, "uid": uid}
+	if page > 1 {
+		payload["newestId"] = fmt.Sprint(page)
+	} else {
+		payload["lastId"] = "-1"
+	}
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainChat, "/api/message/fetchImportant", 12114, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12114); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) React(ctx context.Context, req ReactReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	if req.ToUID.IsEmpty() || req.MsgID.IsEmpty() {
+		return nil, errors.New("zalo: recipient and message ID are required")
+	}
+	source := req.Source
+	if source == 0 {
+		source = 6
+	}
+	msgType := req.MsgType
+	if msgType == 0 {
+		msgType = 1
+	}
+	cid := req.ClientID
+	if cid == 0 {
+		cid = nextClientID()
+	}
+	rType := reactionTypeForIcon(req.Icon, req.RType)
+	innerMsg, err := json.Marshal(map[string]any{
+		"rMsg":   []map[string]any{{"gMsgID": req.MsgID.String(), "cMsgID": parseCliMsgIDInt(req.CliMsgID), "msgType": msgType}},
+		"rIcon":  req.Icon,
+		"rType":  rType,
+		"source": source,
+	})
+	if err != nil {
+		return nil, err
+	}
+	payload := requestPayload{
+		"react_list": []map[string]any{{"message": string(innerMsg), "clientId": cid}},
+		"toid":       s.resolveTargetUID(req.ToUID),
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainReaction, "/api/message/reaction", 12410, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12410); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) ReactDelivered(ctx context.Context, req ReactReceiptReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	payload := requestPayload{"reactInfos": req.ReactInfos, "senderId": req.SenderID}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainReaction, "/api/message/react_delivered", 12423, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12423); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) ReactSeen(ctx context.Context, req ReactReceiptReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	payload := requestPayload{"reactInfos": req.ReactInfos, "senderId": req.SenderID}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainReaction, "/api/message/react_seen", 12448, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12448); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) GetLastSeenReact(ctx context.Context, req LastSeenReactReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: message service is unavailable")
+	}
+	payload := requestPayload{"reactInfos": req.ReactInfos, "group": []string{}, "oneone": req.ReactInfos}
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainReaction, "/api/react/gLastSn", 12450, payload, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12450); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *MessageService) KeepAlive(ctx context.Context) error {
+	if s == nil || s.client == nil {
+		return errors.New("zalo: message service is unavailable")
+	}
+	env, err := s.client.http.SessionGet(ctx, endpoints.DomainChat, "/keepalive", nil, nil)
+	if err != nil {
+		return err
+	}
+	return checkEnvelope(env, 11770)
+}
+
+func decodeSendResult(raw json.RawMessage, clientID string) (*model.SendResult, error) {
+	var response struct {
+		ClientID model.ID        `json:"clientId"`
+		MsgID    model.ID        `json:"msgId"`
+		Data     json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return nil, fmt.Errorf("zalo: decode send response: %w", err)
+	}
+	if len(response.Data) > 0 {
+		var nested struct {
+			ClientID model.ID `json:"clientId"`
+			MsgID    model.ID `json:"msgId"`
+		}
+		if err := json.Unmarshal(response.Data, &nested); err == nil {
+			if response.ClientID.IsEmpty() {
+				response.ClientID = nested.ClientID
+			}
+			if response.MsgID.IsEmpty() {
+				response.MsgID = nested.MsgID
+			}
+		}
+	}
+	cid := response.ClientID.String()
+	if cid == "" {
+		cid = clientID
+	}
+	return &model.SendResult{ClientID: cid, MsgID: response.MsgID, Raw: append(json.RawMessage(nil), raw...)}, nil
+}
+
+var _ *httpclient.Envelope
