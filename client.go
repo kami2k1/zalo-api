@@ -212,6 +212,9 @@ func (c *Client) Close() error {
 	if handle != nil {
 		handle.Close()
 	}
+	if c.http != nil {
+		c.http.Close()
+	}
 	return nil
 }
 

@@ -18,6 +18,9 @@ import (
 	"sync"
 	"time"
 
+	fhttp "github.com/bogdanfinn/fhttp"
+	tls_client "github.com/bogdanfinn/tls-client"
+	"github.com/bogdanfinn/tls-client/profiles"
 	"github.com/kami2k1/zalo-api/internal/crypto"
 	"github.com/kami2k1/zalo-api/internal/endpoints"
 	"golang.org/x/net/proxy"
@@ -52,6 +55,8 @@ type MultipartFile struct {
 type Client struct {
 	mu              sync.RWMutex
 	hc              *http.Client
+	tlsHC           tls_client.HttpClient
+	defaultTimeout  time.Duration
 	jar             *SessionJar
 	registry        *endpoints.Registry
 	userAgent       string
@@ -145,13 +150,27 @@ func New(opts Options) (*Client, error) {
 		timeout = 20 * time.Second
 	}
 	hc := opts.HTTPClient
+	var tlsHC tls_client.HttpClient
 	if hc == nil {
-		tr, err := BuildTransport(opts.ProxyURL)
-		if err != nil {
-			return nil, err
+		tlsOpts := []tls_client.HttpClientOption{
+			tls_client.WithClientProfile(profiles.Chrome_108),
+			tls_client.WithCookieJar(jar.AsFHTTP()),
+			tls_client.WithTimeoutMilliseconds(0),
 		}
+		if opts.ProxyURL != "" {
+			tlsOpts = append(tlsOpts, tls_client.WithProxyUrl(opts.ProxyURL))
+		}
+		var err error
+		tlsHC, err = tls_client.NewHttpClient(tls_client.NewNoopLogger(), tlsOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("httpclient: init tls-client: %w", err)
+		}
+		wsTr := http.DefaultTransport.(*http.Transport).Clone()
+		wsTr.Proxy = nil
+		wsTr.DialContext = tlsHC.GetDialer().DialContext
+		wsTr.DialTLSContext = tlsHC.GetTLSDialer()
 		hc = &http.Client{
-			Transport: tr,
+			Transport: wsTr,
 			Jar:       jar,
 			Timeout:   timeout,
 		}
@@ -182,6 +201,8 @@ func New(opts Options) (*Client, error) {
 	}
 	return &Client{
 		hc:              hc,
+		tlsHC:           tlsHC,
+		defaultTimeout:  timeout,
 		jar:             jar,
 		registry:        reg,
 		userAgent:       ua,
@@ -198,6 +219,15 @@ func (c *Client) Jar() *SessionJar              { return c.jar }
 func (c *Client) Registry() *endpoints.Registry { return c.registry }
 func (c *Client) HTTPClient() *http.Client      { return c.hc }
 func (c *Client) UserAgent() string             { return c.userAgent }
+
+func (c *Client) Close() {
+	if c.tlsHC != nil {
+		c.tlsHC.Close()
+	}
+	if c.hc != nil {
+		c.hc.CloseIdleConnections()
+	}
+}
 
 func (c *Client) Identity() (imei string, computerName string, language string, firstLaunch int64) {
 	c.mu.RLock()
@@ -612,22 +642,91 @@ func cloneHTTPClient(source *http.Client, timeout time.Duration) *http.Client {
 }
 
 func (c *Client) doJSON(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, timeoutOverride time.Duration) (*Envelope, error) {
+	statusCode, rawBody, reqPath, err := c.performRequest(ctx, method, rawURL, contentType, body, timeoutOverride)
+	if err != nil {
+		return nil, err
+	}
+	if statusCode == http.StatusRequestTimeout && len(bytes.TrimSpace(rawBody)) > 0 {
+		var env Envelope
+		if err := json.Unmarshal(rawBody, &env); err == nil && (env.ErrorCode != 0 || len(env.Data) > 0 || env.ErrorMessage != "") {
+			return &env, nil
+		}
+	}
+	if statusCode == http.StatusRequestTimeout || statusCode >= 500 {
+		return nil, &HTTPError{StatusCode: statusCode, Path: reqPath}
+	}
+	var env Envelope
+	if err := json.Unmarshal(rawBody, &env); err != nil {
+		return nil, fmt.Errorf("invalid json from %s (http %d): %w", reqPath, statusCode, err)
+	}
+	return &env, nil
+}
+
+func (c *Client) performRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, timeoutOverride time.Duration) (int, []byte, string, error) {
+	if c.tlsHC != nil {
+		return c.performTLSClientRequest(ctx, method, rawURL, contentType, body, timeoutOverride)
+	}
+	return c.performStdRequest(ctx, method, rawURL, contentType, body, timeoutOverride)
+}
+
+func (c *Client) performTLSClientRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, timeoutOverride time.Duration) (int, []byte, string, error) {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	effectiveTimeout := c.defaultTimeout
+	if timeoutOverride > 0 {
+		effectiveTimeout = timeoutOverride
+	}
+	if effectiveTimeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, effectiveTimeout)
+		defer cancel()
+	}
+	req, err := fhttp.NewRequestWithContext(reqCtx, method, rawURL, body)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header[fhttp.HeaderOrderKey] = []string{
+		"accept",
+		"content-type",
+		"user-agent",
+		"accept-encoding",
+		"cookie",
+	}
+	resp, err := c.tlsHC.Do(req)
+	if err != nil {
+		return 0, nil, req.URL.Path, err
+	}
+	defer resp.Body.Close()
+	bodyReader := fhttp.DecompressBody(resp)
+	if bodyReader != resp.Body {
+		defer bodyReader.Close()
+	}
+	rawBody, err := io.ReadAll(bodyReader)
+	if err != nil {
+		return 0, nil, req.URL.Path, err
+	}
+	return resp.StatusCode, rawBody, req.URL.Path, nil
+}
+
+func (c *Client) performStdRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, timeoutOverride time.Duration) (int, []byte, string, error) {
 	reqCtx := ctx
 	var cancel context.CancelFunc
 	httpClient := c.hc
 	if timeoutOverride > 0 {
 		reqCtx, cancel = context.WithTimeout(ctx, timeoutOverride)
 		defer cancel()
-		if httpClient.Timeout == 0 || httpClient.Timeout > timeoutOverride {
-			httpClient = cloneHTTPClient(httpClient, timeoutOverride)
-		} else if httpClient.Timeout < timeoutOverride {
+		if httpClient.Timeout == 0 || httpClient.Timeout > timeoutOverride || httpClient.Timeout < timeoutOverride {
 			httpClient = cloneHTTPClient(httpClient, timeoutOverride)
 		}
 	}
-	
 	req, err := http.NewRequestWithContext(reqCtx, method, rawURL, body)
 	if err != nil {
-		return nil, err
+		return 0, nil, "", err
 	}
 	req.Header.Set("User-Agent", c.userAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
@@ -636,25 +735,12 @@ func (c *Client) doJSON(ctx context.Context, method string, rawURL string, conte
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, req.URL.Path, err
 	}
 	defer resp.Body.Close()
 	rawBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return 0, nil, req.URL.Path, err
 	}
-	if resp.StatusCode == http.StatusRequestTimeout && len(bytes.TrimSpace(rawBody)) > 0 {
-		var env Envelope
-		if err := json.Unmarshal(rawBody, &env); err == nil && (env.ErrorCode != 0 || len(env.Data) > 0 || env.ErrorMessage != "") {
-			return &env, nil
-		}
-	}
-	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {
-		return nil, &HTTPError{StatusCode: resp.StatusCode, Path: req.URL.Path}
-	}
-	var env Envelope
-	if err := json.Unmarshal(rawBody, &env); err != nil {
-		return nil, fmt.Errorf("invalid json from %s (http %d): %w", req.URL.Path, resp.StatusCode, err)
-	}
-	return &env, nil
+	return resp.StatusCode, rawBody, req.URL.Path, nil
 }

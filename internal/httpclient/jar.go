@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
 var zaloCookieTargets = []struct {
@@ -188,4 +190,71 @@ func (s *SessionJar) Clear() {
 	s.jar = j
 	s.tracked = make(map[string]StoredCookie)
 	s.mu.Unlock()
+}
+
+// AsFHTTP adapts SessionJar to bogdanfinn/fhttp.CookieJar so tls-client shares
+// the exact same cookie state (including zpw_sek and session snapshots) as WebSocket.
+func (s *SessionJar) AsFHTTP() fhttp.CookieJar {
+	return &fhttpJarAdapter{jar: s}
+}
+
+type fhttpJarAdapter struct {
+	jar *SessionJar
+}
+
+func (a *fhttpJarAdapter) SetCookies(u *url.URL, cookies []*fhttp.Cookie) {
+	if len(cookies) == 0 {
+		return
+	}
+	converted := make([]*http.Cookie, 0, len(cookies))
+	for _, c := range cookies {
+		if c == nil {
+			continue
+		}
+		converted = append(converted, &http.Cookie{
+			Name:       c.Name,
+			Value:      c.Value,
+			Quoted:     c.Quoted,
+			Path:       c.Path,
+			Domain:     c.Domain,
+			Expires:    c.Expires,
+			RawExpires: c.RawExpires,
+			MaxAge:     c.MaxAge,
+			Secure:     c.Secure,
+			HttpOnly:   c.HttpOnly,
+			SameSite:   http.SameSite(c.SameSite),
+			Raw:        c.Raw,
+			Unparsed:   c.Unparsed,
+		})
+	}
+	a.jar.SetCookies(u, converted)
+}
+
+func (a *fhttpJarAdapter) Cookies(u *url.URL) []*fhttp.Cookie {
+	cookies := a.jar.Cookies(u)
+	if len(cookies) == 0 {
+		return nil
+	}
+	converted := make([]*fhttp.Cookie, 0, len(cookies))
+	for _, c := range cookies {
+		if c == nil {
+			continue
+		}
+		converted = append(converted, &fhttp.Cookie{
+			Name:       c.Name,
+			Value:      c.Value,
+			Quoted:     c.Quoted,
+			Path:       c.Path,
+			Domain:     c.Domain,
+			Expires:    c.Expires,
+			RawExpires: c.RawExpires,
+			MaxAge:     c.MaxAge,
+			Secure:     c.Secure,
+			HttpOnly:   c.HttpOnly,
+			SameSite:   fhttp.SameSite(c.SameSite),
+			Raw:        c.Raw,
+			Unparsed:   c.Unparsed,
+		})
+	}
+	return converted
 }
