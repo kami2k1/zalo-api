@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -60,6 +62,7 @@ func newServiceTestClient(t *testing.T, serverURL string) *Client {
 			endpoints.DomainAIFeatures:       serverURL,
 			endpoints.DomainZInstantMsg:      serverURL,
 			endpoints.DomainBanner:           serverURL,
+			endpoints.DomainEmojiStatus:      serverURL,
 		},
 	})
 	if err := client.jar.SetAppCookie("fixture-session"); err != nil {
@@ -94,7 +97,7 @@ func TestMessageSendTextUsesEncryptedSessionBody(t *testing.T) {
 		if r.Method != http.MethodPost || r.URL.Path != "/api/message/sms" {
 			t.Errorf("request = %s %s", r.Method, r.URL.Path)
 		}
-		if r.URL.Query().Get("zpw_ver") != "694" || r.URL.Query().Get("zpw_type") != "30" {
+		if r.URL.Query().Get("zpw_ver") != "694" || r.URL.Query().Get("zpw_type") != "24" {
 			t.Errorf("common query missing: %s", r.URL.RawQuery)
 		}
 		payload, err := encryptedPayloadFromRequest(r)
@@ -297,84 +300,58 @@ func TestResponseDataPreservesFlatPayload(t *testing.T) {
 }
 
 func TestAll22ServicesAttachedAndCallable(t *testing.T) {
-	var paths []string
+	received := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.URL.Path)
-		_, _ = w.Write([]byte(`{"error_code":0,"data":{"userId":"100","photoId":"p1","poll_id":99,"msgId":"m1"}}`))
+		select {
+		case received <- r.Method + " " + r.URL.Path:
+		default:
+			t.Errorf("unexpected extra request %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"error_code":0,"data":{"userId":"100","photoId":"p1","normalUrl":"https://example.test/photo","poll_id":99,"msgId":"m1"}}`))
 	}))
 	defer server.Close()
 	client := newServiceTestClient(t, server.URL)
+	defer client.Close()
 	ctx := context.Background()
+	check := func(want string) func(any, error) {
+		return func(_ any, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("%s: %v", want, err)
+			}
+			select {
+			case got := <-received:
+				if got != want {
+					t.Errorf("got %s, want %s", got, want)
+				}
+			default:
+				t.Errorf("missing request for %s", want)
+			}
+		}
+	}
 
-	if _, err := client.Auth.CheckHasPassword(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Message.React(ctx, ReactReq{ToUID: "100", MsgID: "m1", Icon: model.ReactHeart}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.File.UploadPhoto(ctx, UploadChunkReq{TargetID: "100", FileName: "a.png", Content: []byte("img")}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Group.ListV4(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Friend.GetProfile(ctx, "0901234567", 40); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Profile.GetMe(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Conv.ListPinned(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Board.List(ctx, "g123", 1, 1, 10, ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Poll.GetDetail(ctx, 99); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Label.Get(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Alias.ListV2(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.QuickMsg.List(ctx, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.AutoReply.List(ctx, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Catalog.ListCatalogs(ctx, CatalogListReq{Limit: 10}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Transfer.GetConfig(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Sticker.ListCategoriesV2(ctx, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Cloud.GetBackupMsgInfo(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Translate.Manual(ctx, "xin chào", "vi", "en"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Call.GetServerInfo(ctx, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.E2EE.GetKey(ctx, map[string]any{"uid": "100"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Setting.GetMe(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Raw.Get(ctx, endpoints.DomainChat, "/keepalive", nil); err != nil {
-		t.Fatal(err)
-	}
-	if len(paths) != 22 {
-		t.Fatalf("expected 22 service calls, got %d: %v", len(paths), paths)
-	}
+	check("GET /api/update/checkHasPassword")(client.Auth.CheckHasPassword(ctx))
+	check("POST /api/message/reaction")(client.Message.React(ctx, ReactReq{ToUID: "100", MsgID: "m1", Icon: model.ReactHeart}))
+	check("POST /api/message/upload/photo")(client.File.UploadPhoto(ctx, UploadChunkReq{TargetID: "100", FileName: "a.png", Content: []byte("img")}))
+	check("GET /api/group/getlg/v4")(client.Group.ListV4(ctx))
+	check("GET /api/friend/profile/get")(client.Friend.GetProfile(ctx, "0901234567", 40))
+	check("GET /api/social/profile/me-v2")(client.Profile.GetMe(ctx))
+	check("GET /api/pinconvers/list")(client.Conv.ListPinned(ctx))
+	check("GET /api/board/list")(client.Board.List(ctx, "g123", 1, 1, 10, ""))
+	check("GET /api/poll/detail")(client.Poll.GetDetail(ctx, 99))
+	check("GET /api/convlabel/get")(client.Label.Get(ctx))
+	check("GET /api/alias/list/v2")(client.Alias.ListV2(ctx))
+	check("GET /api/quickmessage/list")(client.QuickMsg.List(ctx, 0))
+	check("GET /api/autoreply/list")(client.AutoReply.List(ctx, 0))
+	check("POST /api/prodcatalog/catalog/list")(client.Catalog.ListCatalogs(ctx, CatalogListReq{Limit: 10}))
+	check("GET /api/transfer/conf")(client.Transfer.GetConfig(ctx))
+	check("GET /api/message/sticker/category/list/v2")(client.Sticker.ListCategoriesV2(ctx, 0))
+	check("GET /api/message/get_backupmsginfo")(client.Cloud.GetBackupMsgInfo(ctx))
+	check("POST /api/aifeatures/translate/v1/manual")(client.Translate.Manual(ctx, "xin chào", "vi", "en"))
+	check("GET /api/voicecall/requestcall")(client.Call.GetServerInfo(ctx, nil))
+	check("POST /api/e2ee/pc/t/message/delivered")(client.E2EE.MarkDelivered(ctx, map[string]any{"msgId": "100"}))
+	check("GET /api/setting/me")(client.Setting.GetMe(ctx))
+	check("GET /keepalive")(client.Raw.Get(ctx, endpoints.DomainChat, "/keepalive", nil))
 }
 
 func TestDispatchUndoAndTypingEvents(t *testing.T) {
@@ -403,5 +380,142 @@ func TestDispatchUndoAndTypingEvents(t *testing.T) {
 	}
 	if gotTyping.UID != "111" || gotTyping.Action != "typing" || gotTyping.IsGroup {
 		t.Fatalf("unexpected typing event: %+v", gotTyping)
+	}
+}
+
+func TestNormalizeReceiptMsgInfosSerializesObjectsToJSONString(t *testing.T) {
+	already, err := normalizeReceiptMsgInfos(`{"data":[]}`)
+	if err != nil || already != `{"data":[]}` {
+		t.Fatalf("string passthrough failed: %v %v", already, err)
+	}
+	encoded, err := normalizeReceiptMsgInfos(map[string]any{"senderId": "123", "data": []any{}})
+	if err != nil {
+		t.Fatalf("map normalize failed: %v", err)
+	}
+	str, ok := encoded.(string)
+	if !ok || str == "" {
+		t.Fatalf("expected JSON string, got %T (%v)", encoded, encoded)
+	}
+	var roundTrip map[string]any
+	if err := json.Unmarshal([]byte(str), &roundTrip); err != nil || roundTrip["senderId"] != "123" {
+		t.Fatalf("unexpected normalized json: %q err=%v", str, err)
+	}
+}
+
+func TestNextReqCallIDUniqueUnderConcurrency(t *testing.T) {
+	const total = 100
+	ids := make(chan int, total)
+	for i := 0; i < total; i++ {
+		go func() {
+			ids <- nextReqCallID()
+		}()
+	}
+	seen := make(map[int]struct{}, total)
+	for i := 0; i < total; i++ {
+		id := <-ids
+		if id <= 0 {
+			t.Fatalf("invalid reqCallID %d", id)
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate reqCallID %d", id)
+		}
+		seen[id] = struct{}{}
+	}
+}
+
+func TestKeepAliveAndProfilePingSendEncryptedIMEIAndStatus(t *testing.T) {
+	var seenKeepAlive, seenPing bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload, err := encryptedPayloadFromRequest(r)
+		if err != nil {
+			t.Errorf("decode encrypted request %s: %v", r.URL.Path, err)
+			return
+		}
+		switch r.URL.Path {
+		case "/keepalive":
+			seenKeepAlive = true
+			if imei, _ := payload["imei"].(string); imei == "" {
+				t.Errorf("keepalive missing imei: %#v", payload)
+			}
+		case "/api/social/profile/ping":
+			seenPing = true
+			if status, _ := payload["status"].(float64); status != 1 {
+				t.Errorf("profile/ping expected status=1, got %#v", payload)
+			}
+			if imei, _ := payload["imei"].(string); imei == "" {
+				t.Errorf("profile/ping missing imei: %#v", payload)
+			}
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"error_code":0,"data":{}}`))
+	}))
+	defer server.Close()
+
+	client := newServiceTestClient(t, server.URL)
+	if err := client.Message.KeepAlive(context.Background()); err != nil {
+		t.Fatalf("KeepAlive failed: %v", err)
+	}
+	if err := client.Profile.Ping(context.Background()); err != nil {
+		t.Fatalf("Profile.Ping failed: %v", err)
+	}
+	if !seenKeepAlive || !seenPing {
+		t.Fatalf("expected both keepalive and profile/ping calls: keepalive=%v ping=%v", seenKeepAlive, seenPing)
+	}
+}
+
+func TestPurgeMediaCacheRemovesCachedFiles(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "custom.mp4")
+	if err := os.WriteFile(src, []byte("fake-mp4-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	specs := []struct {
+		kind string
+		ext  string
+	}{
+		{kind: "aud", ext: "ogg"},
+		{kind: "vid848x480", ext: "h264"},
+		{kind: "vid480x848", ext: "h264"},
+	}
+	var cachedPaths []string
+	for _, spec := range specs {
+		p, err := mediaCachePath(src, spec.kind, spec.ext)
+		if err != nil {
+			t.Fatalf("mediaCachePath(%s): %v", spec.kind, err)
+		}
+		if err := os.WriteFile(p, []byte("cached"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cachedPaths = append(cachedPaths, p)
+	}
+
+	PurgeMediaCache(src)
+	for _, p := range cachedPaths {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected cached file %s to be removed, stat err=%v", p, err)
+		}
+	}
+}
+
+func TestResolveFFmpegBinaryHonorsEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	fakeFFmpeg := filepath.Join(dir, "ffmpeg.exe")
+	fakeFFprobe := filepath.Join(dir, "ffprobe.exe")
+	if err := os.WriteFile(fakeFFmpeg, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeFFprobe, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOT_FFMPEG_PATH", fakeFFmpeg)
+	t.Setenv("BOT_FFPROBE_PATH", fakeFFprobe)
+
+	gotFF, err := ResolveFFmpegBinary()
+	if err != nil || gotFF != fakeFFmpeg {
+		t.Fatalf("ResolveFFmpegBinary got=%q err=%v want=%q", gotFF, err, fakeFFmpeg)
+	}
+	gotFP, err := ResolveFFprobeBinary()
+	if err != nil || gotFP != fakeFFprobe {
+		t.Fatalf("ResolveFFprobeBinary got=%q err=%v want=%q", gotFP, err, fakeFFprobe)
 	}
 }

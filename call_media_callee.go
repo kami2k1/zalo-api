@@ -14,15 +14,46 @@ import (
 )
 
 type IncomingCall struct {
-	CallID    int
-	CallerID  model.ID
-	CallerU32 uint32
-	SelfU32   uint32
-	IsVideo   bool
-	IsGroup   bool
-	Session   string
-	Servers   []zrtpRelayServer
-	Data      map[string]any
+	CallID       int
+	CallerID     model.ID
+	CallerU32    uint32
+	SelfU32      uint32
+	IsVideo      bool
+	IsGroup      bool
+	Session      string
+	Servers      []zrtpRelayServer
+	Data         map[string]any
+	RingRingSent bool
+}
+
+// NotifyIncomingRinging sends command 407 (/api/voicecall/ringring) when an
+// incoming 1-1 call begins ringing so the remote caller transitions from
+// "Đang kết nối..." to "Đang đổ chuông...". It is idempotent per callID and
+// prevents AcceptMediaCall from sending a duplicate 407.
+func (s *CallService) NotifyIncomingRinging(ctx context.Context, ic *IncomingCall) error {
+	if s == nil || s.client == nil {
+		return errors.New("zalo: call service is unavailable")
+	}
+	if ic == nil || ic.CallID <= 0 || ic.CallerID.IsEmpty() {
+		return errors.New("zalo: incoming call details are required")
+	}
+	if ic.IsGroup {
+		return nil
+	}
+	if ic.RingRingSent || s.wasRingRingSent(ic.CallID) {
+		ic.RingRingSent = true
+		return nil
+	}
+	if _, err := s.SendRingRing(ctx, map[string]any{
+		"callerId": ic.CallerID.String(),
+		"callId":   ic.CallID,
+		"status":   0,
+		"imei":     identityIMEI(s.client),
+	}); err != nil {
+		return fmt.Errorf("zalo: ringring (407) failed: %w", err)
+	}
+	ic.RingRingSent = true
+	return nil
 }
 
 func ParseIncomingCall(sig event.CallSignal) (*IncomingCall, error) {
@@ -49,7 +80,7 @@ func ParseIncomingCall(sig event.CallSignal) (*IncomingCall, error) {
 		if ts < 1_000_000_000_000 {
 			ts *= 1000
 		}
-		if time.Since(time.UnixMilli(ts)) > 90*time.Second {
+		if time.Since(time.UnixMilli(ts)) > 60*time.Second {
 			return nil, errors.New("zalo: call request too old")
 		}
 	}
@@ -112,24 +143,29 @@ func (s *CallService) AcceptMediaCall(ctx context.Context, ic *IncomingCall, cfg
 		ringCh:       make(chan struct{}),
 		answerCh:     make(chan struct{}),
 		doneCh:       make(chan struct{}),
+		pliNotify:    make(chan struct{}, 1),
 	}
-	sess.logf("IN", "callId=%d caller=%s from32=%d self32=%d video=%v servers=%d", ic.CallID, ic.CallerID, ic.CallerU32, selfU32, ic.IsVideo, len(ic.Servers))
+	sess.videoEnabled.Store(cfg.IsVideo && !cfg.StartCameraPaused)
+	if cfg.IsVideo && cfg.StartCameraPaused {
+		sess.videoOverride.Store(true)
+	}
+	sess.logf("IN", "callId=%d caller=%s from32=%d self32=%d video=%v camPaused=%v servers=%d", ic.CallID, ic.CallerID, ic.CallerU32, selfU32, ic.IsVideo, cfg.StartCameraPaused, len(ic.Servers))
 
 	sess.unsubSignal = s.client.Handle.OnCallSignal(func(evCtx context.Context, sig event.CallSignal) {
 		sess.handleCallSignal(evCtx, sig)
 	})
 
 	imei := identityIMEI(s.client)
-	if _, err := s.SendSignal(ctx, map[string]any{
-		"callerId": ic.CallerID.String(),
-		"callId":   ic.CallID,
-		"status":   0,
-		"imei":     imei,
-	}); err != nil {
-		_ = sess.Close()
-		return nil, fmt.Errorf("zalo: ringring (407) failed: %w", err)
+	if !ic.RingRingSent && !s.wasRingRingSent(ic.CallID) {
+		if err := s.NotifyIncomingRinging(ctx, ic); err != nil {
+			_ = sess.Close()
+			return nil, err
+		}
+		sess.logf("407", "ringring sent")
+	} else {
+		ic.RingRingSent = true
+		sess.logf("407", "ringring already sent on ringing")
 	}
-	sess.logf("407", "ringring sent")
 
 	srvList := make([]any, 0, len(ic.Servers))
 	for _, srv := range ic.Servers {
@@ -156,7 +192,7 @@ func (s *CallService) AcceptMediaCall(ctx context.Context, ic *IncomingCall, cfg
 	sess.rtpIP = rtpIP
 	sess.rtcpIP = rtcpIP
 
-	if _, err := s.SendCancel(ctx, map[string]any{
+	if _, err := s.Answer(ctx, map[string]any{
 		"callerId":    ic.CallerID.String(),
 		"callId":      ic.CallID,
 		"status":      0,
@@ -182,18 +218,26 @@ func (s *CallService) AcceptMediaCall(ctx context.Context, ic *IncomingCall, cfg
 			go cfg.OnAnswered(ic.CallID)
 		}
 	})
-	go func() {
-		time.Sleep(300 * time.Millisecond)
+	if !sess.stopped(ctx) {
 		sess.startMediaFeeders(ctx)
 		go sess.runMediaLoop()
-		if ic.IsVideo {
-			time.Sleep(300 * time.Millisecond)
+	}
+	go func() {
+		if !cfg.ExternalMediaState && sess.isVideoSession() {
+			time.Sleep(250 * time.Millisecond)
+			if sess.stopped(ctx) {
+				return
+			}
+			isOnCam := 0
+			if sess.isVideoEnabled() {
+				isOnCam = 1
+			}
 			gctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
 			_, _ = s.GetInfo(gctx, map[string]any{
 				"calleeId": ic.CallerID.String(),
 				"callId":   ic.CallID,
-				"isOnCam":  1,
+				"isOnCam":  isOnCam,
 				"isOnMic":  0,
 				"data":     "",
 			})
@@ -204,6 +248,7 @@ func (s *CallService) AcceptMediaCall(ctx context.Context, ic *IncomingCall, cfg
 
 type AutoAnswerOptions struct {
 	Config    func(ic *IncomingCall) MediaCallConfig
+	Authorize func(ic *IncomingCall) bool
 	OnSession func(ic *IncomingCall, sess *MediaCallSession)
 	OnError   func(ic *IncomingCall, err error)
 	MaxCalls  int
@@ -223,7 +268,11 @@ func (s *CallService) AutoAnswerMediaCalls(ctx context.Context, opts AutoAnswerO
 		if err != nil || len(ic.Servers) == 0 {
 			return
 		}
+		if opts.Authorize != nil && !opts.Authorize(ic) {
+			return
+		}
 		mu.Lock()
+
 		now := time.Now()
 		for id, t := range seen {
 			if now.Sub(t) > 10*time.Minute {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,14 +126,88 @@ func ensureMediaCache(src, kind, ext string, build func(src string, dst string) 
 	return job.path, job.err
 }
 
+func resolveMediaBinary(name string, envVars ...string) (string, error) {
+	exeName := name
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(exeName), ".exe") {
+		exeName += ".exe"
+	}
+	for _, envKey := range envVars {
+		if candidate := strings.TrimSpace(os.Getenv(envKey)); candidate != "" {
+			if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+				if abs, absErr := filepath.Abs(candidate); absErr == nil {
+					return abs, nil
+				}
+				return candidate, nil
+			}
+		}
+	}
+	if p, err := exec.LookPath(name); err == nil && p != "" {
+		return p, nil
+	}
+
+	var dirs []string
+	if exePath, err := os.Executable(); err == nil && exePath != "" {
+		exeDir := filepath.Dir(exePath)
+		dirs = append(dirs, filepath.Join(exeDir, "bin"), exeDir)
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		dirs = append(dirs, filepath.Join(wd, "bin"), wd)
+	}
+	for _, d := range dirs {
+		cand := filepath.Join(d, exeName)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			if abs, absErr := filepath.Abs(cand); absErr == nil {
+				return abs, nil
+			}
+			return cand, nil
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		var winCandidates []string
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			winCandidates = append(winCandidates, filepath.Join(localApp, "Microsoft", "WinGet", "Links", exeName))
+			for _, pat := range []string{
+				filepath.Join(localApp, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "*", "bin", exeName),
+				filepath.Join(localApp, "Microsoft", "WinGet", "Packages", "*ffmpeg*", "*", "bin", exeName),
+			} {
+				if matches, _ := filepath.Glob(pat); len(matches) > 0 {
+					winCandidates = append(winCandidates, matches...)
+				}
+			}
+		}
+		winCandidates = append(winCandidates,
+			filepath.Join(`C:\ffmpeg\bin`, exeName),
+			filepath.Join(`C:\ProgramData\chocolatey\bin`, exeName),
+		)
+		for _, cand := range winCandidates {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return cand, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("zalo: %s binary not found in PATH or standard locations", name)
+}
+
+// ResolveFFmpegBinary locates ffmpeg.exe / ffmpeg in env, PATH, app bin/, or standard package directories.
+func ResolveFFmpegBinary() (string, error) {
+	return resolveMediaBinary("ffmpeg", "BOT_FFMPEG_PATH", "FFMPEG_PATH")
+}
+
+// ResolveFFprobeBinary locates ffprobe.exe / ffprobe in env, PATH, app bin/, or standard package directories.
+func ResolveFFprobeBinary() (string, error) {
+	return resolveMediaBinary("ffprobe", "BOT_FFPROBE_PATH", "FFPROBE_PATH")
+}
+
 func transcodeToCache(src, out string, build func(src string, dst string) []string) (string, error) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
+	ffmpegBin, err := ResolveFFmpegBinary()
+	if err != nil {
 		return "", err
 	}
 	tmp := out + "." + strconv.FormatInt(time.Now().UnixNano(), 36) + ".tmp"
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", build(src, tmp)...)
+	cmd := exec.CommandContext(ctx, ffmpegBin, build(src, tmp)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -220,7 +295,11 @@ func ensureAudioCache(src string) (string, error) {
 }
 
 func probeVideoSize(src string) (int, int) {
-	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation", "-of", "csv=p=0:s=x", src).Output()
+	ffprobeBin, err := ResolveFFprobeBinary()
+	if err != nil {
+		return 0, 0
+	}
+	out, err := exec.Command(ffprobeBin, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation", "-of", "csv=p=0:s=x", src).Output()
 	if err != nil {
 		return 0, 0
 	}
@@ -250,6 +329,125 @@ func resolveVideoSize(src, aspect string) (int, int) {
 func ensureVideoCache(src, aspect string) (string, error) {
 	w, h := resolveVideoSize(src, aspect)
 	return ensureMediaCache(src, "vid"+strconv.Itoa(w)+"x"+strconv.Itoa(h), "h264", func(s, d string) []string { return videoFFmpegArgs(s, false, d, w, h) })
+}
+
+func fileNonEmpty(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && st.Size() > 0
+}
+
+// HasCachedMedia reports whether transcoded audio/video cache already exists on disk for src.
+func HasCachedMedia(src string, isVideo bool, aspect string) bool {
+	if strings.TrimSpace(src) == "" {
+		return false
+	}
+	if isVideo {
+		w, h := resolveVideoSize(src, aspect)
+		if p, err := mediaCachePath(src, "vid"+strconv.Itoa(w)+"x"+strconv.Itoa(h), "h264"); err == nil && fileNonEmpty(p) {
+			return true
+		}
+		return false
+	}
+	if p, err := mediaCachePath(src, "aud", "ogg"); err == nil && fileNonEmpty(p) {
+		return true
+	}
+	return false
+}
+
+func isNoAudioStreamErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "does not contain any stream") ||
+		strings.Contains(lower, "matches no streams") ||
+		strings.Contains(lower, "output file does not contain any stream")
+}
+
+// WarmMediaCacheFileSync builds audio and video caches for src and waits until complete or ctx cancels.
+func WarmMediaCacheFileSync(ctx context.Context, src string, isVideo bool, aspect string) (audioCachePath, videoCachePath string, err error) {
+	if _, err := ResolveFFmpegBinary(); err != nil {
+		return "", "", err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	type res struct {
+		path string
+		err  error
+	}
+	audCh := make(chan res, 1)
+	go func() {
+		p, e := ensureAudioCache(src)
+		audCh <- res{path: p, err: e}
+	}()
+
+	var vidCh chan res
+	if isVideo {
+		vidCh = make(chan res, 1)
+		go func() {
+			p, e := ensureVideoCache(src, aspect)
+			vidCh <- res{path: p, err: e}
+		}()
+	}
+
+	var audRes, vidRes res
+	audDone := false
+	vidDone := !isVideo
+	for !audDone || !vidDone {
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case r := <-audCh:
+			audRes = r
+			audDone = true
+		case r := <-vidCh:
+			vidRes = r
+			vidDone = true
+		}
+	}
+
+	if isVideo && vidRes.err != nil {
+		return audRes.path, "", vidRes.err
+	}
+	if audRes.err != nil && !isNoAudioStreamErr(audRes.err) {
+		if !isVideo {
+			return "", "", audRes.err
+		}
+		// Even for video calls, silent clips without an audio track can still play video cleanly.
+		return "", vidRes.path, nil
+	}
+	return audRes.path, vidRes.path, nil
+}
+
+// PurgeMediaCache deletes any pre-transcoded temp cache artifacts generated for src.
+// Callers must invoke this before removing src from disk so file stats match the cache hash.
+func PurgeMediaCache(src string) {
+	if strings.TrimSpace(src) == "" {
+		return
+	}
+	specs := []struct {
+		kind string
+		ext  string
+	}{
+		{kind: "aud", ext: "ogg"},
+		{kind: "vid848x480", ext: "h264"},
+		{kind: "vid480x848", ext: "h264"},
+	}
+	for _, spec := range specs {
+		out, err := mediaCachePath(src, spec.kind, spec.ext)
+		if err != nil {
+			continue
+		}
+		mediaCacheMu.Lock()
+		delete(mediaCacheJobs, out)
+		mediaCacheMu.Unlock()
+		_ = os.Remove(out)
+	}
 }
 
 func (m *MediaCallSession) feedOpusFromCache(ctx context.Context, path string) bool {

@@ -89,6 +89,8 @@ func (d *Dispatcher) On(fn any) (unsubscribe func()) {
 		key, invoke = "friend_control", func(ctx context.Context, ev any) { handler(ctx, ev.(event.FriendControl)) }
 	case func(context.Context, event.CallSignal):
 		key, invoke = "call_signal", func(ctx context.Context, ev any) { handler(ctx, ev.(event.CallSignal)) }
+	case func(context.Context, event.ControlEvent):
+		key, invoke = "control_event", func(ctx context.Context, ev any) { handler(ctx, ev.(event.ControlEvent)) }
 	case func(context.Context, event.CloudUpdate):
 		key, invoke = "cloud_update", func(ctx context.Context, ev any) { handler(ctx, ev.(event.CloudUpdate)) }
 	case func(context.Context, event.SyncState):
@@ -97,6 +99,8 @@ func (d *Dispatcher) On(fn any) (unsubscribe func()) {
 		key, invoke = "e2ee_signal", func(ctx context.Context, ev any) { handler(ctx, ev.(event.E2EESignal)) }
 	case func(context.Context, event.RawFrame):
 		key, invoke = "raw_frame", func(ctx context.Context, ev any) { handler(ctx, ev.(event.RawFrame)) }
+	case func(context.Context, event.QueueOverflow):
+		key, invoke = "queue_overflow", func(ctx context.Context, ev any) { handler(ctx, ev.(event.QueueOverflow)) }
 	default:
 		return func() {}
 	}
@@ -185,6 +189,10 @@ func (d *Dispatcher) OnCallSignal(fn func(context.Context, event.CallSignal)) fu
 	return d.On(fn)
 }
 
+func (d *Dispatcher) OnControlEvent(fn func(context.Context, event.ControlEvent)) func() {
+	return d.On(fn)
+}
+
 func (d *Dispatcher) OnCloudUpdate(fn func(context.Context, event.CloudUpdate)) func() {
 	return d.On(fn)
 }
@@ -199,6 +207,19 @@ func (d *Dispatcher) OnE2EESignal(fn func(context.Context, event.E2EESignal)) fu
 
 func (d *Dispatcher) OnRawFrame(fn func(context.Context, event.RawFrame)) func() {
 	return d.On(fn)
+}
+
+func (d *Dispatcher) OnQueueOverflow(fn func(context.Context, event.QueueOverflow)) func() {
+	return d.On(fn)
+}
+
+func (d *Dispatcher) hasRawFrameHandlers() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return !d.closed && len(d.handlers["raw_frame"]) != 0
 }
 
 func (d *Dispatcher) Dispatch(ctx context.Context, ev any) error {
@@ -235,6 +256,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, ev any) error {
 	return nil
 }
 
+// Close requests shutdown and may be called by a handler. Wait joins workers separately.
 func (d *Dispatcher) Close() {
 	if d == nil {
 		return
@@ -247,7 +269,13 @@ func (d *Dispatcher) Close() {
 	d.closed = true
 	d.cancel()
 	d.mu.Unlock()
-	d.workers.Wait()
+}
+
+// Wait waits for workers to exit after Close. Call it outside event handlers.
+func (d *Dispatcher) Wait() {
+	if d != nil {
+		d.workers.Wait()
+	}
 }
 
 func (d *Dispatcher) worker() {
@@ -257,6 +285,9 @@ func (d *Dispatcher) worker() {
 		case <-d.ctx.Done():
 			return
 		case job := <-d.jobs:
+			if d.ctx.Err() != nil {
+				return
+			}
 			func() {
 				defer func() { _ = recover() }()
 				job.fn(job.ctx, job.ev)
@@ -299,6 +330,8 @@ func eventKey(ev any) (string, bool) {
 		return "friend_control", true
 	case event.CallSignal:
 		return "call_signal", true
+	case event.ControlEvent:
+		return "control_event", true
 	case event.CloudUpdate:
 		return "cloud_update", true
 	case event.SyncState:
@@ -307,6 +340,8 @@ func eventKey(ev any) (string, bool) {
 		return "e2ee_signal", true
 	case event.RawFrame:
 		return "raw_frame", true
+	case event.QueueOverflow:
+		return "queue_overflow", true
 	default:
 		return "", false
 	}

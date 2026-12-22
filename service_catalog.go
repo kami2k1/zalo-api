@@ -57,10 +57,10 @@ func (s *CatalogService) ListCatalogs(ctx context.Context, req CatalogListReq) (
 		lastProd = -1
 	}
 	payload := map[string]any{
-		"return_list_catalog": true,
-		"limit":               limit,
-		"last_product_id":     lastProd,
-		"page":                req.Page,
+		"version_list_catalog": 0,
+		"limit":                limit,
+		"last_product_id":      lastProd,
+		"page":                 req.Page,
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainCatalog, "/api/prodcatalog/catalog/list", 12038, payload, nil)
 	if err != nil {
@@ -120,7 +120,7 @@ func (s *CatalogService) RegisterCatalog(ctx context.Context) (json.RawMessage, 
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: catalog service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainCatalog, "/api/prodcatalog/catalog/register", 12031, map[string]any{}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainCatalog, "/api/prodcatalog/catalog/register", 12031, map[string]any{"enable": 1}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -136,21 +136,17 @@ func (s *CatalogService) ListProducts(ctx context.Context, req ProductListReq) (
 	}
 	limit := req.Limit
 	if limit <= 0 {
-		limit = 20
+		limit = 100
 	}
 	lastProd := req.LastProduct
 	if lastProd == 0 {
 		lastProd = -1
 	}
-	version := req.Version
-	if version == 0 {
-		version = -1
-	}
 	payload := map[string]any{
 		"catalog_id":      req.CatalogID,
 		"limit":           limit,
-		"version_catalog": version,
-		"last_product_id": lastProd,
+		"version_catalog": req.Version,
+		"last_product_id": fmt.Sprint(lastProd),
 		"page":            req.Page,
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainCatalog, "/api/prodcatalog/product/list", 12039, payload, nil)
@@ -163,14 +159,12 @@ func (s *CatalogService) ListProducts(ctx context.Context, req ProductListReq) (
 	return env.Data, nil
 }
 
+// ViewProduct retains catalogID for compatibility. The PC endpoint only accepts a product ID.
 func (s *CatalogService) ViewProduct(ctx context.Context, productID string, catalogID string) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: catalog service is unavailable")
 	}
 	payload := map[string]any{"product_id": productID}
-	if catalogID != "" {
-		payload["catalog_id"] = catalogID
-	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainCatalog, "/api/prodcatalog/product/view", 12057, payload, nil)
 	if err != nil {
 		return nil, err
@@ -256,7 +250,7 @@ func (s *CatalogService) DeleteProduct(ctx context.Context, productID string, ca
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: catalog service is unavailable")
 	}
-	payload := map[string]any{"product_ids": productID, "catalog_id": catalogID}
+	payload := map[string]any{"product_id": productID, "catalog_id": catalogID}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainCatalog, "/api/prodcatalog/product/delete", 12042, payload, nil)
 	if err != nil {
 		return nil, err
@@ -295,9 +289,10 @@ func (s *CatalogService) UploadProductPhoto(ctx context.Context, fileName string
 		"chunkId":    1,
 	}
 	env, err := s.client.http.SessionPostMultipart(ctx, endpoints.DomainFile, "/api/product/upload/photo", payload, nil, httpclient.MultipartFile{
-		FieldName: "chunkContent",
-		FileName:  fileName,
-		Content:   content,
+		AcceptChunkAck: true,
+		FieldName:      "chunkContent",
+		FileName:       fileName,
+		Content:        content,
 	})
 	if err != nil {
 		return nil, err
@@ -368,7 +363,7 @@ func (s *TransferService) GetConfig(ctx context.Context) (json.RawMessage, error
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: transfer service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainZInstantMsg, "/api/transfer/conf", 15309, map[string]any{}, nil)
+	env, err := s.client.http.SessionGetNoParams(ctx, endpoints.DomainZInstantMsg, "/api/transfer/conf", 15309, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +377,7 @@ func (s *TransferService) ListAccounts(ctx context.Context) (json.RawMessage, er
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: transfer service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainZInstantMsg, "/api/transfer/list", 15298, map[string]any{}, nil)
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainZInstantMsg, "/api/transfer/list", 15298, map[string]any{"page": 0, "limit": 10}, nil)
 	if err != nil {
 		return nil, err
 	}

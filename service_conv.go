@@ -88,7 +88,7 @@ func (s *ConvService) AddUnreadMark(ctx context.Context, targets []UnreadMarkTar
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: conv service is unavailable")
 	}
-	paramJSON, err := buildUnreadMarkParam(targets)
+	paramJSON, err := buildUnreadMarkParam(targets, identityIMEI(s.client), false)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +106,7 @@ func (s *ConvService) RemoveUnreadMark(ctx context.Context, targets []UnreadMark
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: conv service is unavailable")
 	}
-	paramJSON, err := buildUnreadMarkParam(targets)
+	paramJSON, err := buildUnreadMarkParam(targets, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -134,12 +134,15 @@ func (s *ConvService) ListPinned(ctx context.Context) (json.RawMessage, error) {
 	return env.Data, nil
 }
 
-func (s *ConvService) UpdatePinned(ctx context.Context, actionType int, conversations []string) (json.RawMessage, error) {
+func (s *ConvService) UpdatePinned(ctx context.Context, version int, conversations []string) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: conv service is unavailable")
 	}
+	if conversations == nil {
+		conversations = []string{}
+	}
 	payload := map[string]any{
-		"version":       actionType,
+		"version":       version,
 		"conversations": conversations,
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainConversation, "/api/pinconvers/update", 12121, payload, nil)
@@ -152,14 +155,23 @@ func (s *ConvService) UpdatePinned(ctx context.Context, actionType int, conversa
 	return env.Data, nil
 }
 
-func (s *ConvService) UpdatePinnedV2(ctx context.Context, conversations []string, version int64) (json.RawMessage, error) {
+func (s *ConvService) UpdatePinnedV2(ctx context.Context, conversations []string, actionType int64) (json.RawMessage, error) {
+	return s.UpdatePinnedInTab(ctx, conversations, actionType, 0)
+}
+
+// UpdatePinnedInTab updates pinned conversations in the specified inbox tab
+// (tab 0 = Priority / Ưu tiên, tab 1 = Other / Khác; actionType 1 = pin, 2 = unpin).
+func (s *ConvService) UpdatePinnedInTab(ctx context.Context, conversations []string, actionType int64, tab int) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: conv service is unavailable")
 	}
+	if conversations == nil {
+		conversations = []string{}
+	}
 	payload := map[string]any{
-		"actionType":    version,
+		"actionType":    actionType,
 		"conversations": conversations,
-		"tab":           0,
+		"tab":           tab,
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainConversation, "/api/pinconvers/updatev2", 12122, payload, nil)
 	if err != nil {
@@ -360,33 +372,54 @@ func (s *ConvService) GetGroupOfflineCM(ctx context.Context, payload map[string]
 	return env.Data, nil
 }
 
-func buildUnreadMarkParam(targets []UnreadMarkTarget) (string, error) {
+// The PC client uses separate wire formats for adding and removing marks.
+// A conversation-only mark uses the PC sentinel for an unspecified message.
+func buildUnreadMarkParam(targets []UnreadMarkTarget, imei string, remove bool) (string, error) {
 	now := time.Now().UnixMilli()
-	convsUser := make([]map[string]any, 0)
-	convsGroup := make([]map[string]any, 0)
+	groups, users := []any{}, []any{}
+	groupData, userData := []any{}, []any{}
+	seen := make(map[UnreadMarkTarget]bool, len(targets))
 	for _, t := range targets {
-		entry := map[string]any{
-			"id":    t.TargetID.StripGroupPrefix(),
-			"cliId": now,
-			"fromD": 0,
-			"ts":    now,
+		if t.IsGroup {
+			t.TargetID = model.ID(t.TargetID.StripGroupPrefix())
+		}
+		if t.TargetID.IsEmpty() || t.TargetID == "0" {
+			return "", errors.New("zalo: invalid unread mark target")
+		}
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		row := map[string]any{"id": t.TargetID, "ts": now}
+		var entry any = row
+		if remove {
+			entry = t.TargetID
+			if t.IsGroup {
+				groupData = append(groupData, row)
+			} else {
+				userData = append(userData, row)
+			}
+		} else {
+			row["cliMsgId"] = "-1"
+			row["fromUid"] = "-1"
 		}
 		if t.IsGroup {
-			convsGroup = append(convsGroup, entry)
+			groups = append(groups, entry)
 		} else {
-			entry["id"] = t.TargetID.String()
-			convsUser = append(convsUser, entry)
+			users = append(users, entry)
 		}
 	}
-	encoded, err := json.Marshal(map[string]any{
-		"convsGroup": convsGroup,
-		"convsUser":  convsUser,
-		"imei":       "",
-	})
-	if err != nil {
-		return "", err
+	if len(seen) == 0 {
+		return "", errors.New("zalo: missing unread mark targets")
 	}
-	return string(encoded), nil
+	param := map[string]any{"convsGroup": groups, "convsUser": users}
+	if remove {
+		param["convsGroupData"], param["convsUserData"] = groupData, userData
+	} else {
+		param["imei"] = imei
+	}
+	encoded, err := json.Marshal(param)
+	return string(encoded), err
 }
 
 func jsonString(v any) (string, error) {
@@ -398,4 +431,52 @@ func jsonString(v any) (string, error) {
 		return "", err
 	}
 	return string(encoded), nil
+}
+
+type BlockSharingReq struct {
+	ThreadID model.ID
+	IsGroup  bool
+	Enabled  bool
+}
+
+func (s *ConvService) GetBlockSharing(ctx context.Context) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: conv service is unavailable")
+	}
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainConversation, "/api/conv/blocksharing/getConvers", 12178, map[string]any{}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12178); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *ConvService) UpdateBlockSharing(ctx context.Context, req BlockSharingReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: conv service is unavailable")
+	}
+	id := req.ThreadID.String()
+	group, enabled := 0, 0
+	if req.IsGroup {
+		group = 1
+		id = req.ThreadID.StripGroupPrefix()
+	}
+	if req.Enabled {
+		enabled = 1
+	}
+	if id == "" {
+		return nil, errors.New("zalo: thread ID required")
+	}
+	_, _, lang, _ := s.client.http.Identity()
+	params := map[string]any{"threadId": id, "isGroup": group, "isEnabled": enabled, "clientLang": lang}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainConversation, "/api/conv/blocksharing/updateConvers", 12179, params, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, 12179); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
 }

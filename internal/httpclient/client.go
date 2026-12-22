@@ -46,10 +46,22 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("http %d from %s", e.StatusCode, e.Path)
 }
 
+func (e *HTTPError) HTTPStatus() int {
+	return e.StatusCode
+}
+
+type requestOptions struct {
+	commandID int
+	timeout   time.Duration
+	headers   map[string]string
+}
+
 type MultipartFile struct {
-	FieldName string
-	FileName  string
-	Content   []byte
+	// AcceptChunkAck is specific to the PC media upload protocol, not backups.
+	AcceptChunkAck bool
+	FieldName      string
+	FileName       string
+	Content        []byte
 }
 
 type Client struct {
@@ -331,7 +343,7 @@ func (c *Client) PreAuthRequest(ctx context.Context, method string, path string,
 		bodyReader = strings.NewReader(encodedQuery)
 	}
 
-	env, err := c.doJSON(ctx, method, reqURL, "application/x-www-form-urlencoded", bodyReader, 0)
+	env, err := c.doJSON(ctx, method, reqURL, "application/x-www-form-urlencoded", bodyReader, requestOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -372,14 +384,119 @@ func (c *Client) GetPlainSigned(ctx context.Context, domainType string, path str
 		cloned["signkey"] = crypto.ComputeSignKey(signAction, cloned)
 	}
 	fullURL := baseURL + path + "?" + EncodeFormQuery(cloned)
-	return c.doJSON(ctx, http.MethodGet, fullURL, "", nil, 0)
+	return c.doJSON(ctx, http.MethodGet, fullURL, "", nil, requestOptions{})
 }
 
 func (c *Client) GetRawURL(ctx context.Context, rawURL string, timeout time.Duration) (*Envelope, error) {
-	return c.doJSON(ctx, http.MethodGet, rawURL, "", nil, timeout)
+	return c.doJSON(ctx, http.MethodGet, rawURL, "", nil, requestOptions{timeout: timeout})
+}
+
+// DownloadRaw performs an authenticated GET request using the client's session
+// cookie jar and headers, reading at most maxBytes bytes (default 256 MiB when
+// maxBytes <= 0). Non-2xx responses return *HTTPError.
+func (c *Client) DownloadRaw(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return nil, fmt.Errorf("httpclient: invalid download URL %q", rawURL)
+	}
+	if maxBytes <= 0 {
+		maxBytes = 256 << 20
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	if c.tlsHC != nil {
+		return c.downloadRawTLS(ctx, parsed.String(), maxBytes, timeout)
+	}
+	return c.downloadRawStd(ctx, parsed.String(), maxBytes, timeout)
+}
+
+func (c *Client) downloadRawTLS(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := fhttp.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	req.Header[fhttp.HeaderOrderKey] = []string{
+		"accept",
+		"user-agent",
+		"accept-encoding",
+		"cookie",
+	}
+	resp, err := c.tlsHC.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Path: req.URL.Path}
+	}
+	bodyReader := fhttp.DecompressBody(resp)
+	if bodyReader != resp.Body {
+		defer bodyReader.Close()
+	}
+	data, err := io.ReadAll(io.LimitReader(bodyReader, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("httpclient: download from %s exceeded max size %d bytes", req.URL.Path, maxBytes)
+	}
+	return data, nil
+}
+
+func (c *Client) downloadRawStd(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	httpClient := cloneHTTPClient(c.hc, timeout)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "*/*")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Path: req.URL.Path}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("httpclient: download from %s exceeded max size %d bytes", req.URL.Path, maxBytes)
+	}
+	return data, nil
 }
 
 func (c *Client) SessionGet(ctx context.Context, domainType string, path string, payload any, extraQuery map[string]string) (*Envelope, error) {
+	return c.sessionGet(ctx, domainType, path, payload, extraQuery, requestOptions{})
+}
+
+// SessionGetNoParams sends a command with just the common query and per-request headers.
+func (c *Client) SessionGetNoParams(ctx context.Context, domainType, path string, commandID int, headers map[string]string) (*Envelope, error) {
+	return c.sessionGet(ctx, domainType, path, nil, nil, requestOptions{commandID: commandID, headers: headers})
+}
+
+func (c *Client) SessionGetCommandHeaders(ctx context.Context, domainType, path string, commandID int, payload any, headers map[string]string) (*Envelope, error) {
+	return c.sessionGet(ctx, domainType, path, payload, nil, requestOptions{commandID: commandID, headers: headers})
+}
+
+// PostPlainForm is for endpoints that expect all fields in the form body.
+func (c *Client) PostPlainForm(ctx context.Context, domainType, path string, commandID int, fields map[string]string) (*Envelope, error) {
+	return c.executeWithRetryCommand(ctx, domainType, http.MethodPost, c.registry.Resolve(domainType)+path,
+		"application/x-www-form-urlencoded", []byte(EncodeFormQuery(fields)), requestOptions{commandID: commandID})
+}
+
+func (c *Client) sessionGet(ctx context.Context, domainType, path string, payload any, extraQuery map[string]string, opts requestOptions) (*Envelope, error) {
 	baseURL := c.registry.Resolve(domainType)
 	zpwVer, zpwType, _ := c.registry.Versions()
 	common := endpoints.CommonQuery(zpwVer, zpwType)
@@ -397,7 +514,7 @@ func (c *Client) SessionGet(ctx context.Context, domainType string, path string,
 	if len(extraQuery) > 0 {
 		fullURL += "&" + EncodeFormQuery(extraQuery)
 	}
-	env, err := c.executeWithRetry(ctx, domainType, http.MethodGet, fullURL, "", nil)
+	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodGet, fullURL, "", nil, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +555,7 @@ func (c *Client) SessionGetCommand(ctx context.Context, domainType string, path 
 		query += "&" + EncodeFormQuery(extraQuery)
 	}
 	fullURL := baseURL + path + "?" + query
-	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodGet, fullURL, "", nil, commandID)
+	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodGet, fullURL, "", nil, requestOptions{commandID: commandID})
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +574,7 @@ func (c *Client) SessionPostCommand(ctx context.Context, domainType string, path
 		return nil, err
 	}
 	body := []byte("params=" + crypto.EncodeURIComponent(encoded))
-	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodPost, fullURL, "application/x-www-form-urlencoded", body, commandID)
+	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodPost, fullURL, "application/x-www-form-urlencoded", body, requestOptions{commandID: commandID})
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +593,7 @@ func (c *Client) SessionPostCommandBody(ctx context.Context, domainType string, 
 		return nil, err
 	}
 	body := []byte("params=" + crypto.EncodeURIComponent(encoded))
-	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodPost, fullURL, "application/x-www-form-urlencoded", body, commandID)
+	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodPost, fullURL, "application/x-www-form-urlencoded", body, requestOptions{commandID: commandID})
 	if err != nil {
 		return nil, err
 	}
@@ -540,20 +657,80 @@ func (c *Client) SessionPostMultipart(ctx context.Context, domainType string, pa
 	if err != nil {
 		return nil, err
 	}
+	if env == nil || env.ErrorCode != 0 {
+		return env, nil
+	}
+	decoded, err := c.decodeSessionEnvelope(env)
+	// Only a chunk upload treats these inner codes as acknowledgements.
+	if err == nil && file.AcceptChunkAck && field == "chunkContent" && (decoded.ErrorCode == 1 || decoded.ErrorCode == 220) && len(decoded.Data) > 0 && decoded.Data[0] == '{' {
+		decoded.ErrorCode, decoded.ErrorMessage = 0, ""
+	}
+	return decoded, err
+}
+
+// SessionPostMultipartForm sends a multipart/form-data POST where the AES-encrypted
+// payload is placed in a multipart text form field (e.g. "param") alongside the
+// binary file part (e.g. "file_data"), matching Zalo PC /api/backuppc2mb/upload.
+func (c *Client) SessionPostMultipartForm(ctx context.Context, domainType string, path string, commandID int, paramField string, payload any, file MultipartFile, timeout time.Duration) (*Envelope, error) {
+	baseURL := c.registry.Resolve(domainType)
+	zpwVer, zpwType, _ := c.registry.Versions()
+	fullURL := baseURL + path + "?" + endpoints.CommonQuery(zpwVer, zpwType)
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if payload != nil {
+		enc, err := c.encryptPayload(payload)
+		if err != nil {
+			return nil, err
+		}
+		pf := paramField
+		if pf == "" {
+			pf = "param"
+		}
+		if err := mw.WriteField(pf, enc); err != nil {
+			return nil, err
+		}
+	}
+	field := file.FieldName
+	if field == "" {
+		field = "file_data"
+	}
+	fname := file.FileName
+	if fname == "" {
+		fname = "backup_chunk"
+	}
+	part, err := mw.CreateFormFile(field, fname)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(file.Content); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodPost, fullURL, mw.FormDataContentType(), buf.Bytes(), requestOptions{commandID: commandID, timeout: timeout})
+	if err != nil {
+		return nil, err
+	}
+	if env == nil || env.ErrorCode != 0 {
+		return env, nil
+	}
 	return c.decodeSessionEnvelope(env)
 }
 
-func (c *Client) DecodeSessionData(raw json.RawMessage) (json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return raw, nil
+func (c *Client) decodeSessionEnvelope(env *Envelope) (*Envelope, error) {
+	if env == nil || env.ErrorCode != 0 {
+		return env, nil
 	}
-	if trimmed[0] != '"' {
-		return raw, nil
+	raw := env.Data
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return env, nil
 	}
 	var cipherText string
 	if err := json.Unmarshal(trimmed, &cipherText); err != nil || cipherText == "" {
-		return raw, nil
+		return env, nil
 	}
 	decryptKey := c.DecryptKey()
 	if decryptKey == "" {
@@ -563,28 +740,31 @@ func (c *Client) DecodeSessionData(raw json.RawMessage) (json.RawMessage, error)
 	if err != nil {
 		return nil, err
 	}
-	var inner Envelope
-	if err := json.Unmarshal(plain, &inner); err == nil && (len(inner.Data) > 0 || inner.ErrorCode != 0) {
-		if inner.ErrorCode != 0 && !((inner.ErrorCode == 1 || inner.ErrorCode == 220) && len(inner.Data) > 0) {
-			return nil, fmt.Errorf("inner error_code=%d: %s", inner.ErrorCode, inner.ErrorMessage)
-		}
-		if len(inner.Data) > 0 {
-			return append(json.RawMessage(nil), inner.Data...), nil
-		}
+	if !json.Valid(plain) {
+		return nil, errors.New("invalid JSON in decrypted session response")
 	}
-	return json.RawMessage(plain), nil
+	// Business payloads may themselves contain data, reqId or act. Only
+	// unwrap an object that actually declares a protocol status.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(plain, &fields) == nil && fields["error_code"] != nil {
+		var inner Envelope
+		if err := json.Unmarshal(plain, &inner); err != nil {
+			return nil, fmt.Errorf("invalid decrypted envelope: %w", err)
+		}
+		return &inner, nil
+	}
+	return &Envelope{Data: plain}, nil
 }
 
-func (c *Client) decodeSessionEnvelope(env *Envelope) (*Envelope, error) {
-	if env == nil || env.ErrorCode != 0 {
-		return env, nil
-	}
-	decoded, err := c.DecodeSessionData(env.Data)
+func (c *Client) DecodeSessionData(raw json.RawMessage) (json.RawMessage, error) {
+	decoded, err := c.decodeSessionEnvelope(&Envelope{Data: raw})
 	if err != nil {
 		return nil, err
 	}
-	env.Data = decoded
-	return env, nil
+	if decoded.ErrorCode != 0 {
+		return nil, fmt.Errorf("inner error_code=%d: %s", decoded.ErrorCode, decoded.ErrorMessage)
+	}
+	return decoded.Data, nil
 }
 
 func (c *Client) encryptPayload(payload any) (string, error) {
@@ -596,10 +776,10 @@ func (c *Client) encryptPayload(payload any) (string, error) {
 }
 
 func (c *Client) executeWithRetry(ctx context.Context, domainType string, method string, fullURL string, contentType string, body []byte) (*Envelope, error) {
-	return c.executeWithRetryCommand(ctx, domainType, method, fullURL, contentType, body, 0)
+	return c.executeWithRetryCommand(ctx, domainType, method, fullURL, contentType, body, requestOptions{})
 }
 
-func (c *Client) executeWithRetryCommand(ctx context.Context, domainType string, method string, fullURL string, contentType string, body []byte, commandID int) (*Envelope, error) {
+func (c *Client) executeWithRetryCommand(ctx context.Context, domainType string, method string, fullURL string, contentType string, body []byte, opts requestOptions) (*Envelope, error) {
 	maxAttempts := c.maxRetries
 	if c.disableRetries {
 		maxAttempts = 0
@@ -618,19 +798,24 @@ func (c *Client) executeWithRetryCommand(ctx context.Context, domainType string,
 		if len(body) > 0 {
 			reader = bytes.NewReader(body)
 		}
-		env, err := c.doJSON(ctx, method, currentURL, contentType, reader, 0)
+		env, err := c.doJSON(ctx, method, currentURL, contentType, reader, opts)
 		if err == nil {
 			return env, nil
 		}
 		lastErr = err
+		var httpErr *HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 &&
+			httpErr.StatusCode != http.StatusRequestTimeout && httpErr.StatusCode != http.StatusTooManyRequests {
+			break
+		}
 		oldBase := c.registry.Resolve(domainType)
 		newBase := c.registry.RotateDomain(domainType)
 		if newBase != oldBase && strings.HasPrefix(currentURL, oldBase) {
 			currentURL = newBase + strings.TrimPrefix(currentURL, oldBase)
 		}
 	}
-	if commandID != 0 {
-		return nil, fmt.Errorf("zalo command %d failed after retries: %w", commandID, lastErr)
+	if opts.commandID != 0 {
+		return nil, fmt.Errorf("zalo command %d failed after retries: %w", opts.commandID, lastErr)
 	}
 	return nil, lastErr
 }
@@ -641,8 +826,8 @@ func cloneHTTPClient(source *http.Client, timeout time.Duration) *http.Client {
 	return &clone
 }
 
-func (c *Client) doJSON(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, timeoutOverride time.Duration) (*Envelope, error) {
-	statusCode, rawBody, reqPath, err := c.performRequest(ctx, method, rawURL, contentType, body, timeoutOverride)
+func (c *Client) doJSON(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, opts requestOptions) (*Envelope, error) {
+	statusCode, rawBody, reqPath, err := c.performRequest(ctx, method, rawURL, contentType, body, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -652,29 +837,32 @@ func (c *Client) doJSON(ctx context.Context, method string, rawURL string, conte
 			return &env, nil
 		}
 	}
-	if statusCode == http.StatusRequestTimeout || statusCode >= 500 {
+	if statusCode == http.StatusRequestTimeout || statusCode == http.StatusTooManyRequests || statusCode >= 500 {
 		return nil, &HTTPError{StatusCode: statusCode, Path: reqPath}
 	}
 	var env Envelope
 	if err := json.Unmarshal(rawBody, &env); err != nil {
+		if statusCode >= 400 && statusCode < 500 {
+			return nil, &HTTPError{StatusCode: statusCode, Path: reqPath}
+		}
 		return nil, fmt.Errorf("invalid json from %s (http %d): %w", reqPath, statusCode, err)
 	}
 	return &env, nil
 }
 
-func (c *Client) performRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, timeoutOverride time.Duration) (int, []byte, string, error) {
+func (c *Client) performRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, opts requestOptions) (int, []byte, string, error) {
 	if c.tlsHC != nil {
-		return c.performTLSClientRequest(ctx, method, rawURL, contentType, body, timeoutOverride)
+		return c.performTLSClientRequest(ctx, method, rawURL, contentType, body, opts)
 	}
-	return c.performStdRequest(ctx, method, rawURL, contentType, body, timeoutOverride)
+	return c.performStdRequest(ctx, method, rawURL, contentType, body, opts)
 }
 
-func (c *Client) performTLSClientRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, timeoutOverride time.Duration) (int, []byte, string, error) {
+func (c *Client) performTLSClientRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, opts requestOptions) (int, []byte, string, error) {
 	reqCtx := ctx
 	var cancel context.CancelFunc
 	effectiveTimeout := c.defaultTimeout
-	if timeoutOverride > 0 {
-		effectiveTimeout = timeoutOverride
+	if opts.timeout > 0 {
+		effectiveTimeout = opts.timeout
 	}
 	if effectiveTimeout > 0 {
 		reqCtx, cancel = context.WithTimeout(ctx, effectiveTimeout)
@@ -689,6 +877,9 @@ func (c *Client) performTLSClientRequest(ctx context.Context, method string, raw
 	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	for name, value := range opts.headers {
+		req.Header.Set(name, value)
 	}
 	req.Header[fhttp.HeaderOrderKey] = []string{
 		"accept",
@@ -713,15 +904,15 @@ func (c *Client) performTLSClientRequest(ctx context.Context, method string, raw
 	return resp.StatusCode, rawBody, req.URL.Path, nil
 }
 
-func (c *Client) performStdRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, timeoutOverride time.Duration) (int, []byte, string, error) {
+func (c *Client) performStdRequest(ctx context.Context, method string, rawURL string, contentType string, body io.Reader, opts requestOptions) (int, []byte, string, error) {
 	reqCtx := ctx
 	var cancel context.CancelFunc
 	httpClient := c.hc
-	if timeoutOverride > 0 {
-		reqCtx, cancel = context.WithTimeout(ctx, timeoutOverride)
+	if opts.timeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, opts.timeout)
 		defer cancel()
-		if httpClient.Timeout == 0 || httpClient.Timeout > timeoutOverride || httpClient.Timeout < timeoutOverride {
-			httpClient = cloneHTTPClient(httpClient, timeoutOverride)
+		if httpClient.Timeout == 0 || httpClient.Timeout > opts.timeout || httpClient.Timeout < opts.timeout {
+			httpClient = cloneHTTPClient(httpClient, opts.timeout)
 		}
 	}
 	req, err := http.NewRequestWithContext(reqCtx, method, rawURL, body)
@@ -732,6 +923,9 @@ func (c *Client) performStdRequest(ctx context.Context, method string, rawURL st
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	for name, value := range opts.headers {
+		req.Header.Set(name, value)
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {

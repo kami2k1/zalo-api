@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/kami2k1/zalo-api/internal/endpoints"
 	"github.com/kami2k1/zalo-api/internal/httpclient"
@@ -52,26 +51,33 @@ type UploadChunkReq struct {
 }
 
 type SendPhotoReq struct {
-	TargetID    model.ID
-	IsGroup     bool
-	PhotoID     model.ID
-	ClientID    string
-	NormalURL   string
-	HDURL       string
-	ThumbURL    string
-	OriURL      string
-	RawURL      string
-	Width       int
-	Height      int
-	HDSize      int64
-	FileSize    int64
-	ThumbSize   int64
-	Caption     string
-	TTL         int64
-	ZSource     int
-	MentionInfo string
-	FileName    string
-	Content     []byte
+	TargetID         model.ID
+	IsGroup          bool
+	PhotoID          model.ID
+	ClientID         string
+	NormalURL        string
+	HDURL            string
+	ThumbURL         string
+	OriURL           string
+	RawURL           string
+	Width            int
+	Height           int
+	HDSize           int64
+	FileSize         int64
+	ThumbSize        int64
+	Caption          string
+	TTL              int64
+	ZSource          int
+	MentionInfo      string
+	FileName         string
+	Content          []byte
+	GroupLayoutID    int64
+	TotalItemInGroup int
+	IDInGroup        int
+	IsGroupLayout    bool
+	SkeletonLayout   string
+	ExtMsgProp       string
+	IsOriginal       bool
 }
 
 type SendPhotoURLReq struct {
@@ -135,13 +141,15 @@ type SendVideoReq struct {
 }
 
 type MediaStoreListReq struct {
-	TargetID  model.ID
-	IsGroup   bool
-	Type      int
-	Limit     int
-	StartTime int64
-	EndTime   int64
-	LastMsgID model.ID
+	TargetID    model.ID
+	IsGroup     bool
+	Type        int
+	MediaType   string
+	Limit       int
+	StartTime   int64
+	EndTime     int64
+	LastMsgID   model.ID
+	LastFetchID int64
 }
 
 type MediaStoreRemoveReq struct {
@@ -172,9 +180,10 @@ func (s *FileService) uploadPhotoDomain(ctx context.Context, domain string, dmPa
 	payload, path, cmd := s.buildChunkPayload(req, dmPath, groupPath, dmCmd, groupCmd)
 	query := uploadTypeParam(req.IsGroup)
 	mpFile := httpclient.MultipartFile{
-		FieldName: "chunkContent",
-		FileName:  req.FileName,
-		Content:   req.Content,
+		AcceptChunkAck: true,
+		FieldName:      "chunkContent",
+		FileName:       req.FileName,
+		Content:        req.Content,
 	}
 	env, err := s.client.http.SessionPostMultipart(ctx, domain, path, payload, query, mpFile)
 	if err != nil {
@@ -192,26 +201,13 @@ func (s *FileService) uploadPhotoDomain(ctx context.Context, domain string, dmPa
 		return nil, fmt.Errorf("zalo: decode uploaded photo: %w", err)
 	}
 	populateUploadedPhotoFields(&uploaded, data)
-	if (!uploaded.ClientID.IsEmpty() || uploaded.Finished != 0) && uploaded.NormalURL == "" && uploaded.HDURL == "" {
-		replayEnv, replayErr := s.client.http.SessionPostMultipart(ctx, domain, path, payload, query, mpFile)
-		if replayErr == nil && checkEnvelope(replayEnv, cmd) == nil {
-			if replayData, err := responseData(replayEnv.Data); err == nil {
-				var replayed model.UploadedPhoto
-				if json.Unmarshal(replayData, &replayed) == nil {
-					populateUploadedPhotoFields(&replayed, replayData)
-					if replayed.NormalURL != "" || replayed.HDURL != "" || !replayed.PhotoID.IsEmpty() {
-						if replayed.PhotoID.IsEmpty() {
-							replayed.PhotoID = uploaded.PhotoID
-						}
-						if replayed.ClientID.IsEmpty() {
-							replayed.ClientID = uploaded.ClientID
-						}
-						uploaded = replayed
-						data = replayData
-					}
-				}
-			}
+	if uploaded.NormalURL == "" && uploaded.HDURL == "" {
+		uploaded.Raw = append(json.RawMessage(nil), data...)
+		data, err = s.finishUpload(ctx, req, data)
+		if err != nil {
+			return &uploaded, err
 		}
+		populateUploadedPhotoFields(&uploaded, data)
 	}
 	uploaded.Raw = append(json.RawMessage(nil), data...)
 	return &uploaded, nil
@@ -310,6 +306,7 @@ func (s *FileService) SendPhotoOriginal(ctx context.Context, req SendPhotoReq) (
 	if req.ThumbSize > 0 {
 		payload["thumbSize"] = req.ThumbSize
 	}
+	applyPhotoAlbumAndOriginalFields(payload, req)
 	path := "/api/message/photo_original/send"
 	cmd := 11773
 	if req.IsGroup {
@@ -344,23 +341,35 @@ func (s *FileService) SendPhoto(ctx context.Context, req SendPhotoReq) (*model.S
 	if len(req.Content) == 0 {
 		return s.SendPhotoOriginal(ctx, req)
 	}
-	if up, upErr := s.UploadPhoto(ctx, UploadChunkReq{
+	up, err := s.UploadPhoto(ctx, UploadChunkReq{
 		TargetID: req.TargetID,
 		IsGroup:  req.IsGroup,
 		FileName: req.FileName,
 		Content:  req.Content,
 		ClientID: req.ClientID,
-	}); upErr == nil && (up.NormalURL != "" || up.HDURL != "") {
-		origReq := req
-		origReq.PhotoID = up.PhotoID
-		origReq.NormalURL = up.NormalURL
-		origReq.HDURL = up.HDURL
-		origReq.ThumbURL = up.ThumbURL
-		origReq.OriURL = up.OriURL
-		if origReq.FileSize <= 0 {
-			origReq.FileSize = int64(len(req.Content))
-		}
-		return s.SendPhotoOriginal(ctx, origReq)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if up.NormalURL == "" && up.HDURL == "" {
+		return nil, ErrUploadPending
+	}
+	req.PhotoID, req.NormalURL, req.HDURL = up.PhotoID, up.NormalURL, up.HDURL
+	req.ThumbURL, req.OriURL = up.ThumbURL, up.OriURL
+	if req.FileSize <= 0 {
+		req.FileSize = int64(len(req.Content))
+	}
+	return s.SendPhotoOriginal(ctx, req)
+}
+
+// SendPhotoDirect sends photo bytes in one multipart request. Choose it up
+// front instead of retrying an upload whose outcome is still unknown.
+func (s *FileService) SendPhotoDirect(ctx context.Context, req SendPhotoReq) (*model.SendResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: file service is unavailable")
+	}
+	if req.TargetID.IsEmpty() || len(req.Content) == 0 {
+		return nil, errors.New("zalo: target ID and content are required")
 	}
 	cidVal, cidStr := resolveClientID(req.ClientID)
 	width := req.Width
@@ -378,6 +387,7 @@ func (s *FileService) SendPhoto(ctx context.Context, req SendPhotoReq) (*model.S
 		"height":   height,
 		"ttl":      req.TTL,
 	}
+	applyPhotoAlbumAndOriginalFields(payload, req)
 	path := "/api/message/photo"
 	cmd := 11152
 	if req.IsGroup {
@@ -518,7 +528,7 @@ func (s *FileService) uploadChunks(ctx context.Context, req UploadChunkReq, dmPa
 			chunkReq.ClientID = cidStr
 			data, err := s.uploadSingleChunk(ctx, chunkReq, dmPath, groupPath, dmCmd, groupCmd)
 			if err != nil {
-				return nil, err
+				return data, err
 			}
 			lastData = data
 		}
@@ -531,9 +541,10 @@ func (s *FileService) uploadSingleChunk(ctx context.Context, req UploadChunkReq,
 	payload, path, cmd := s.buildChunkPayload(req, dmPath, groupPath, dmCmd, groupCmd)
 	query := uploadTypeParam(req.IsGroup)
 	mpFile := httpclient.MultipartFile{
-		FieldName: "chunkContent",
-		FileName:  req.FileName,
-		Content:   req.Content,
+		AcceptChunkAck: true,
+		FieldName:      "chunkContent",
+		FileName:       req.FileName,
+		Content:        req.Content,
 	}
 	env, err := s.client.http.SessionPostMultipart(ctx, endpoints.DomainFile, path, payload, query, mpFile)
 	if err != nil {
@@ -542,36 +553,10 @@ func (s *FileService) uploadSingleChunk(ctx context.Context, req UploadChunkReq,
 	if err := checkEnvelope(env, cmd); err != nil {
 		return nil, err
 	}
-	isLastChunk := req.TotalChunk <= 1 || req.ChunkID == req.TotalChunk
-	if isLastChunk && fieldString(env.Data, "url", "fileUrl", "hdUrl", "normalUrl", "thumbUrl") == "" {
-		fid := fieldString(env.Data, "fileId")
-		for attempt := 0; attempt < 10; attempt++ {
-			if fid != "" {
-				if v, ok := s.client.asyncFiles.Load(fid); ok {
-					if raw, ok := v.(json.RawMessage); ok && fieldString(raw, "url", "fileUrl", "hdUrl", "normalUrl", "thumbUrl") != "" {
-						return raw, nil
-					}
-				}
-			}
-			if attempt > 0 {
-				time.Sleep(400 * time.Millisecond)
-			}
-			if fid != "" {
-				if v, ok := s.client.asyncFiles.Load(fid); ok {
-					if raw, ok := v.(json.RawMessage); ok && fieldString(raw, "url", "fileUrl", "hdUrl", "normalUrl", "thumbUrl") != "" {
-						return raw, nil
-					}
-				}
-			}
-			replayEnv, replayErr := s.client.http.SessionPostMultipart(ctx, endpoints.DomainFile, path, payload, query, mpFile)
-			if replayErr == nil && checkEnvelope(replayEnv, cmd) == nil {
-				if fieldString(replayEnv.Data, "url", "fileUrl", "hdUrl", "normalUrl", "thumbUrl") != "" {
-					return replayEnv.Data, nil
-				}
-			}
-		}
+	if (cmd == 12059 || cmd == 12062) && fieldString(env.Data, "thumbUrl", "thumb") != "" {
+		return env.Data, nil
 	}
-	return env.Data, nil
+	return s.finishUpload(ctx, req, env.Data)
 }
 
 func (s *FileService) SendAsyncFile(ctx context.Context, req SendFileReq) (*model.SendResult, error) {
@@ -813,9 +798,10 @@ func (s *FileService) UploadVoice(ctx context.Context, req UploadChunkReq) (json
 	payload, path, cmd := s.buildChunkPayload(req, "/api/message/voice/upload", "/api/group/voice/upload", 12060, 12063)
 	query := uploadTypeParam(req.IsGroup)
 	mpFile := httpclient.MultipartFile{
-		FieldName: "chunkContent",
-		FileName:  req.FileName,
-		Content:   req.Content,
+		AcceptChunkAck: true,
+		FieldName:      "chunkContent",
+		FileName:       req.FileName,
+		Content:        req.Content,
 	}
 	env, err := s.client.http.SessionPostMultipart(ctx, endpoints.DomainFile, path, payload, query, mpFile)
 	if err != nil {
@@ -824,14 +810,7 @@ func (s *FileService) UploadVoice(ctx context.Context, req UploadChunkReq) (json
 	if err := checkEnvelope(env, cmd); err != nil {
 		return nil, err
 	}
-	if fieldString(env.Data, "fileId") != "" && fieldString(env.Data, "url", "fileUrl", "aac", "amr") == "" {
-		if replayEnv, replayErr := s.client.http.SessionPostMultipart(ctx, endpoints.DomainFile, path, payload, query, mpFile); replayErr == nil && checkEnvelope(replayEnv, cmd) == nil {
-			if fieldString(replayEnv.Data, "url", "fileUrl", "aac", "amr", "fileId") != "" {
-				return replayEnv.Data, nil
-			}
-		}
-	}
-	return env.Data, nil
+	return s.finishUpload(ctx, req, env.Data)
 }
 
 func (s *FileService) SendVoice(ctx context.Context, req SendVoiceReq) (*model.SendResult, error) {
@@ -913,11 +892,42 @@ func (s *FileService) SendVoice(ctx context.Context, req SendVoiceReq) (*model.S
 	return nil, errors.New("zalo: voice content or voice URL is required")
 }
 
+func applyPhotoAlbumAndOriginalFields(payload map[string]any, req SendPhotoReq) {
+	if req.GroupLayoutID > 0 {
+		payload["groupLayoutId"] = req.GroupLayoutID
+	}
+	if req.TotalItemInGroup > 0 {
+		payload["totalItemInGroup"] = req.TotalItemInGroup
+	}
+	if req.GroupLayoutID > 0 || req.TotalItemInGroup > 0 || req.IsGroupLayout || req.IDInGroup > 0 {
+		payload["idInGroup"] = req.IDInGroup
+	}
+	if req.IsGroupLayout {
+		payload["isGroupLayout"] = 1
+	}
+	if req.SkeletonLayout != "" {
+		payload["skeletonLayout"] = req.SkeletonLayout
+	}
+	if req.ExtMsgProp != "" {
+		payload["extMsgProp"] = req.ExtMsgProp
+	} else if req.GroupLayoutID > 0 {
+		if encoded, err := json.Marshal(map[string]any{
+			"groupMediaMsg": map[string]any{"groupLayoutId": req.GroupLayoutID},
+		}); err == nil {
+			payload["extMsgProp"] = string(encoded)
+		}
+	}
+	if req.IsOriginal {
+		payload["is_original"] = 1
+		payload["jcp"] = `{"is_original":1}`
+	}
+}
+
 func (s *FileService) ListMediaStore(ctx context.Context, req MediaStoreListReq) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: file service is unavailable")
 	}
-	payload := s.buildMediaStoreListPayload(req)
+	payload := s.buildMediaStoreListPayload(req, false)
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainMediaStore, "/api/mediastore/list", 11841, payload, nil)
 	if err != nil {
 		return nil, err
@@ -928,11 +938,25 @@ func (s *FileService) ListMediaStore(ctx context.Context, req MediaStoreListReq)
 	return env.Data, nil
 }
 
+// ListConversationMedia follows Zalo PC getMediaFromConversation routing:
+// /api/media/oneone/list (cmd 12220) is used only for the Cloud of Me
+// (sendToMeId) conversation; all other conversations use /api/mediastore/list.
+func (s *FileService) ListConversationMedia(ctx context.Context, req MediaStoreListReq) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: file service is unavailable")
+	}
+	send2Me := s.client.SendToMeID()
+	if !req.IsGroup && !send2Me.IsEmpty() && (req.TargetID == send2Me || req.TargetID == "0" || req.TargetID == s.client.SelfID()) {
+		return s.ListOneOneMedia(ctx, req)
+	}
+	return s.ListMediaStore(ctx, req)
+}
+
 func (s *FileService) PreviewMediaStore(ctx context.Context, req MediaStoreListReq) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: file service is unavailable")
 	}
-	payload := s.buildMediaStoreListPayload(req)
+	payload := s.buildMediaStoreListPayload(req, false)
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainMediaStore, "/api/mediastore/preview", payload, nil)
 	if err != nil {
 		return nil, err
@@ -962,7 +986,7 @@ func (s *FileService) ListOneOneMedia(ctx context.Context, req MediaStoreListReq
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: file service is unavailable")
 	}
-	payload := s.buildMediaStoreListPayload(req)
+	payload := s.buildMediaStoreListPayload(req, true)
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainMediaStoreSendMe, "/api/media/oneone/list", 12220, payload, nil)
 	if err != nil {
 		return nil, err
@@ -977,7 +1001,7 @@ func (s *FileService) PreviewOneOneMedia(ctx context.Context, req MediaStoreList
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: file service is unavailable")
 	}
-	payload := s.buildMediaStoreListPayload(req)
+	payload := s.buildMediaStoreListPayload(req, true)
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainMediaStoreSendMe, "/api/media/oneone/preview", payload, nil)
 	if err != nil {
 		return nil, err
@@ -1049,24 +1073,54 @@ func (s *FileService) buildChunkPayload(req UploadChunkReq, dmPath string, group
 	return payload, dmPath, dmCmd
 }
 
-func (s *FileService) buildMediaStoreListPayload(req MediaStoreListReq) map[string]any {
+func mediaStoreTypeValue(mediaType string, legacyType int) string {
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "media", "image", "images", "photo":
+		return "media"
+	case "file", "files":
+		return "file"
+	case "link", "links":
+		return "link"
+	case "":
+		switch legacyType {
+		case 1:
+			return "media"
+		case 2:
+			return "file"
+		case 3:
+			return "link"
+		default:
+			return "media"
+		}
+	default:
+		return strings.TrimSpace(mediaType)
+	}
+}
+
+func (s *FileService) buildMediaStoreListPayload(req MediaStoreListReq, oneOne bool) map[string]any {
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 30
 	}
 	payload := map[string]any{
-		"type":      req.Type,
-		"limit":     limit,
-		"startTime": req.StartTime,
-		"endTime":   req.EndTime,
-		"lastMsgId": req.LastMsgID,
-		"imei":      identityIMEI(s.client),
+		"media_type": mediaStoreTypeValue(req.MediaType, req.Type),
+		"limit":      limit,
 	}
-	if req.IsGroup {
-		payload["grid"] = req.TargetID.StripGroupPrefix()
+	if !req.LastMsgID.IsEmpty() {
+		payload["last_id"] = req.LastMsgID
+	}
+	if req.LastFetchID > 0 {
+		payload["lastFetchId"] = req.LastFetchID
+	}
+	if req.StartTime > 0 {
+		payload["startTime"] = req.StartTime
+	}
+	if req.EndTime > 0 {
+		payload["endTime"] = req.EndTime
+	}
+	if !oneOne {
 		payload["group_id"] = req.TargetID.StripGroupPrefix()
-	} else {
-		payload["toid"] = req.TargetID
+		payload["imei"] = identityIMEI(s.client)
 	}
 	return payload
 }

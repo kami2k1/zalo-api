@@ -32,18 +32,20 @@ type Undo struct {
 }
 
 type Reaction struct {
-	ActionID  model.ID           `json:"actionId,omitempty"`
-	MsgID     model.ID           `json:"msgId"`
-	CliMsgID  string             `json:"cliMsgId"`
-	SenderID  model.ID           `json:"uidFrom"`
-	TargetID  model.ID           `json:"idTo"`
-	GroupID   model.ID           `json:"groupId,omitempty"`
-	IsGroup   bool               `json:"isGroup"`
-	IsSelf    bool               `json:"isSelf"`
-	Icon      model.ReactionIcon `json:"rIcon"`
-	RType     int                `json:"rType"`
-	Timestamp time.Time          `json:"timestamp"`
-	Raw       json.RawMessage    `json:"raw,omitempty"`
+	ActionID      model.ID           `json:"actionId,omitempty"`
+	MsgID         model.ID           `json:"msgId"`
+	CliMsgID      string             `json:"cliMsgId"`
+	ReactMsgID    model.ID           `json:"reactMsgId,omitempty"`
+	ReactClientID string             `json:"reactClientId,omitempty"`
+	SenderID      model.ID           `json:"uidFrom"`
+	TargetID      model.ID           `json:"idTo"`
+	GroupID       model.ID           `json:"groupId,omitempty"`
+	IsGroup       bool               `json:"isGroup"`
+	IsSelf        bool               `json:"isSelf"`
+	Icon          model.ReactionIcon `json:"rIcon"`
+	RType         int                `json:"rType"`
+	Timestamp     time.Time          `json:"timestamp"`
+	Raw           json.RawMessage    `json:"raw,omitempty"`
 }
 
 type Typing struct {
@@ -62,20 +64,24 @@ type Delivered struct {
 	ConvID        model.ID        `json:"convId"`
 	IsGroup       bool            `json:"isGroup"`
 	DeliveredUIDs []model.ID      `json:"deliveredUids"`
+	Timestamp     int64           `json:"ts,omitempty"`
 	Raw           json.RawMessage `json:"raw,omitempty"`
 }
 
 type Seen struct {
-	MsgID    model.ID        `json:"msgId"`
-	CliMsgID string          `json:"cliMsgId,omitempty"`
-	ConvID   model.ID        `json:"convId"`
-	IsGroup  bool            `json:"isGroup"`
-	SeenUIDs []model.ID      `json:"seenUids"`
-	Raw      json.RawMessage `json:"raw,omitempty"`
+	MsgID     model.ID        `json:"msgId"`
+	CliMsgID  string          `json:"cliMsgId,omitempty"`
+	ConvID    model.ID        `json:"convId"`
+	IsGroup   bool            `json:"isGroup"`
+	SeenUIDs  []model.ID      `json:"seenUids"`
+	Timestamp int64           `json:"ts,omitempty"`
+	Raw       json.RawMessage `json:"raw,omitempty"`
 }
 
 type ClearUnread struct {
-	ConvID  model.ID        `json:"convId"`
-	IsGroup bool            `json:"isGroup"`
-	Raw     json.RawMessage `json:"raw,omitempty"`
+	LastMsgID model.ID        `json:"lastMsgId,omitempty"`
+	Subchat   bool            `json:"subchat,omitempty"`
+	ConvID    model.ID        `json:"convId"`
+	IsGroup   bool            `json:"isGroup"`
+	Raw       json.RawMessage `json:"raw,omitempty"`
 }

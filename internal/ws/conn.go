@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -17,19 +18,22 @@ import (
 var ErrAlreadyListening = errors.New("zalo ws: listener is already running")
 
 type Config struct {
-	URL            string
-	HTTPClient     *http.Client
-	Jar            *httpclient.SessionJar
-	Cipher         *crypto.WSCipher
-	PingInterval   time.Duration
-	AuthTimeout    time.Duration
-	ConnectTimeout time.Duration
-	ReconnectMin   time.Duration
-	ReconnectMax   time.Duration
-	OnConnected    func(endpoint string, reconnected bool)
-	OnDisconnected func(code int, err error, willRetry bool)
-	OnError        func(error)
-	OnFrame        func(Frame, []byte)
+	URL             string
+	URLProvider     func(attempt int) string
+	HTTPClient      *http.Client
+	Jar             *httpclient.SessionJar
+	Cipher          *crypto.WSCipher
+	PingInterval    time.Duration
+	ReadIdleTimeout time.Duration
+	WriteTimeout    time.Duration
+	AuthTimeout     time.Duration
+	ConnectTimeout  time.Duration
+	ReconnectMin    time.Duration
+	ReconnectMax    time.Duration
+	OnConnected     func(endpoint string, reconnected bool)
+	OnDisconnected  func(code int, err error, willRetry bool)
+	OnError         func(error)
+	OnFrame         func(Frame, []byte)
 }
 
 type Conn struct {
@@ -43,7 +47,7 @@ type Conn struct {
 }
 
 func New(config Config) (*Conn, error) {
-	if config.URL == "" {
+	if config.URL == "" && config.URLProvider == nil {
 		return nil, errors.New("zalo ws: missing endpoint")
 	}
 	if config.Jar == nil {
@@ -57,6 +61,16 @@ func New(config Config) (*Conn, error) {
 	}
 	if config.PingInterval <= 0 {
 		config.PingInterval = 60 * time.Second
+	}
+	if config.ReadIdleTimeout == 0 {
+		idle := 3 * config.PingInterval
+		if idle < 3*time.Minute {
+			idle = 3 * time.Minute
+		}
+		config.ReadIdleTimeout = idle
+	}
+	if config.WriteTimeout <= 0 {
+		config.WriteTimeout = 10 * time.Second
 	}
 	if config.AuthTimeout <= 0 {
 		config.AuthTimeout = 15 * time.Second
@@ -104,7 +118,13 @@ func (c *Conn) Run(ctx context.Context) error {
 		if err := runCtx.Err(); err != nil {
 			return err
 		}
-		endpoint, err := SocketURL(c.config.URL, time.Now())
+		baseURL := c.config.URL
+		if c.config.URLProvider != nil {
+			if candidate := c.config.URLProvider(attempt); candidate != "" {
+				baseURL = candidate
+			}
+		}
+		endpoint, err := SocketURL(baseURL, time.Now())
 		if err != nil {
 			return err
 		}
@@ -140,7 +160,8 @@ func (c *Conn) Run(ctx context.Context) error {
 		c.current = wsConn
 		c.mu.Unlock()
 		c.config.Cipher.Reset()
-		readErr := c.runConnection(runCtx, wsConn, endpoint, reconnected)
+		connectedAt := time.Now()
+		authed, readErr := c.runConnection(runCtx, wsConn, endpoint, reconnected)
 		_ = wsConn.Close(websocket.StatusNormalClosure, "")
 		c.mu.Lock()
 		if c.current == wsConn {
@@ -162,6 +183,9 @@ func (c *Conn) Run(ctx context.Context) error {
 			c.notifyDisconnected(code, readErr, false)
 			return readErr
 		}
+		if authed && time.Since(connectedAt) >= c.config.ReconnectMin {
+			attempt = 0
+		}
 		attempt++
 		c.notifyDisconnected(code, readErr, true)
 		if !c.waitRetry(runCtx, attempt) {
@@ -171,28 +195,31 @@ func (c *Conn) Run(ctx context.Context) error {
 	}
 }
 
-func (c *Conn) runConnection(ctx context.Context, conn *websocket.Conn, endpoint string, reconnected bool) error {
+func (c *Conn) runConnection(ctx context.Context, conn *websocket.Conn, endpoint string, reconnected bool) (bool, error) {
 	conn.SetReadLimit(32 << 20)
 	authCtx, cancel := context.WithTimeout(ctx, c.config.AuthTimeout)
 	_, data, err := conn.Read(authCtx)
 	cancel()
 	if err != nil {
-		return err
+		return false, err
 	}
 	frame, err := DecodeFrame(data)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, payload, err := ParseAuthen(frame, c.config.Cipher)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if c.config.OnConnected != nil {
 		c.config.OnConnected(endpoint, reconnected)
 	}
 	if err := c.emitFrame(frame, payload); err != nil {
-		return err
+		return true, err
 	}
+
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
 
 	pingTicker := time.NewTicker(c.config.PingInterval)
 	defer pingTicker.Stop()
@@ -209,6 +236,7 @@ func (c *Conn) runConnection(ctx context.Context, conn *websocket.Conn, endpoint
 				}
 				return
 			}
+			lastActivity.Store(time.Now().UnixNano())
 			frame, err := DecodeFrame(data)
 			if err == nil {
 				err = c.handleFrame(frame)
@@ -222,20 +250,38 @@ func (c *Conn) runConnection(ctx context.Context, conn *websocket.Conn, endpoint
 			}
 		}
 	}()
+	// Send immediate initial keepalive ping right after AUTHEN (matches Zalo PC startPingWss).
+	if initialPing, err := EncodePing(time.Now().UnixMilli()); err != nil {
+		return true, err
+	} else {
+		writeCtx, writeCancel := context.WithTimeout(ctx, c.config.WriteTimeout)
+		writeErr := c.write(writeCtx, conn, initialPing)
+		writeCancel()
+		if writeErr != nil {
+			return true, writeErr
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			readCancel()
-			return ctx.Err()
+			return true, ctx.Err()
 		case err := <-errCh:
-			return err
+			return true, err
 		case <-pingTicker.C:
+			if c.config.ReadIdleTimeout > 0 && time.Since(time.Unix(0, lastActivity.Load())) > c.config.ReadIdleTimeout {
+				readCancel()
+				return true, errors.New("zalo ws: connection idle timeout")
+			}
 			payload, err := EncodePing(time.Now().UnixMilli())
 			if err != nil {
-				return err
+				return true, err
 			}
-			if err := c.write(ctx, conn, payload); err != nil {
-				return err
+			writeCtx, writeCancel := context.WithTimeout(ctx, c.config.WriteTimeout)
+			writeErr := c.write(writeCtx, conn, payload)
+			writeCancel()
+			if writeErr != nil {
+				return true, writeErr
 			}
 		}
 	}
@@ -246,8 +292,22 @@ func (c *Conn) handleFrame(frame Frame) error {
 	if err != nil {
 		return err
 	}
-	if env.Cmd == CmdPing {
+	if env.Cmd == CmdPing && frame.SubCmd != SubKeepActive {
 		return nil
+	}
+	if env.Encrypt == EncryptTypePlain {
+		if env.Cmd == CmdPingActive {
+			return c.emitFrame(frame, frame.Body)
+		}
+		var header struct {
+			Act     string          `json:"act"`
+			ActType string          `json:"act_type"`
+			ReqID   json.RawMessage `json:"reqId"`
+			Err     int             `json:"err"`
+		}
+		if json.Unmarshal(frame.Body, &header) == nil && (header.Act != "" || header.ActType != "" || len(header.ReqID) > 0 || env.ErrorCode != 0 || env.Error != 0 || header.Err != 0) {
+			return c.emitFrame(frame, frame.Body)
+		}
 	}
 	data, err := encodedData(env.Data)
 	if err != nil {

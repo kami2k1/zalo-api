@@ -52,8 +52,9 @@ const (
 
 const (
 	DefaultZPWVer     = 694
-	DefaultZPWType    = 30
+	DefaultZPWType    = 24
 	DefaultLoginType  = 24
+	LegacyWebZPWType  = 30
 	DefaultBaseDomain = "zalo.me"
 	DefaultAuthDomain = "https://wpa.chat.zalo.me"
 	DefaultUINDomain  = "https://chat.zalo.me"
@@ -97,7 +98,7 @@ var defaultFallbacks = map[string]string{
 	DomainConsent:          "https://consent.zalo.me",
 	DomainAuthExtra:        "https://aextra-wpa.chat.zalo.me",
 	DomainMaintenance:      "https://maint.chat.zalo.me",
-	DomainBackupPCMobile:   "https://backup-wpa.chat.zalo.me",
+	DomainBackupPCMobile:   "https://bkpc2mb.zaloapp.com",
 	DomainEmojiStatus:      "https://profile-wpa.chat.zalo.me",
 	DomainAIFeatures:       "https://aifeatures-wpa.chat.zalo.me",
 	DomainBanner:           "https://banner-wpa.chat.zalo.me",
@@ -167,7 +168,22 @@ func (r *Registry) SetVersions(zpwVer int, zpwType int, loginType int) {
 	}
 }
 
+// RestoreVersions restores persisted protocol versions from a saved session
+// snapshot, auto-migrating legacy Desktop PC snapshots that saved zpw_type=30
+// (Web) with login_type=24 (or unset default PC) to zpw_type=24.
 func (r *Registry) RestoreVersions(zpwVer int, zpwType int, loginType int) {
+	effectiveLoginType := loginType
+	if effectiveLoginType <= 0 {
+		r.mu.RLock()
+		effectiveLoginType = r.loginType
+		r.mu.RUnlock()
+	}
+	if effectiveLoginType <= 0 {
+		effectiveLoginType = DefaultLoginType
+	}
+	if zpwType == LegacyWebZPWType && effectiveLoginType == DefaultLoginType {
+		zpwType = DefaultZPWType
+	}
 	r.SetVersions(zpwVer, zpwType, loginType)
 }
 
@@ -446,6 +462,10 @@ func normalizeDomainKey(key string) string {
 		return DomainAIFeatures
 	case "banner":
 		return DomainBanner
+	case "backuppcmobile", "backup_pc_mobile", "backuppcmobiledomain":
+		return DomainBackupPCMobile
+	case "reaction", "reactiondomain", "apireactiondomain":
+		return DomainReaction
 	case "auth", "authdomain":
 		return DomainAuth
 	default:

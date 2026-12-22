@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"encoding/json"
 	"time"
 )
@@ -39,6 +40,8 @@ const (
 	MsgTypeContact  MsgType = "chat.recommended"
 	MsgTypeUndo     MsgType = "chat.undo"
 	MsgTypeLocation MsgType = "chat.location.new"
+	MsgTypeDoodle   MsgType = "chat.doodle"
+	MsgTypeOA       MsgType = "chat.list.action"
 )
 
 type StyleSpan struct {
@@ -90,13 +93,135 @@ func (t MsgType) CliMsgType() int {
 	}
 }
 
+// ReactionMsgType returns the upstream Zalo PC MSG_* wire enum used in
+// reaction rMsg[].msgType payloads (compact-app-pc.pretty.js:71097-71149, 72584-72601).
+func (t MsgType) ReactionMsgType() int {
+	switch t {
+	case MsgTypeText:
+		return 1
+	case MsgTypePhoto:
+		return 2
+	case MsgTypeVoice:
+		return 3
+	case MsgTypeSticker:
+		return 4
+	case MsgTypeDoodle:
+		return 5
+	case MsgTypeContact:
+		return 6
+	case MsgTypeGIF:
+		return 7
+	case MsgTypeLocation:
+		return 17
+	case MsgTypeVideo:
+		return 18
+	case MsgTypeFile:
+		return 19
+	case MsgTypeUndo:
+		return 20
+	case MsgTypeOA:
+		return 21
+	default:
+		return 1
+	}
+}
+
+// PCCliMsgType returns the upstream Zalo PC CLI_MSG_TYPE_* wire enum
+// (compact-app-pc.pretty.js:71490-71531, 72728-72741).
+func (t MsgType) PCCliMsgType() int {
+	switch t {
+	case MsgTypeText:
+		return 1
+	case MsgTypeVoice:
+		return 31
+	case MsgTypePhoto:
+		return 32
+	case MsgTypeSticker:
+		return 36
+	case MsgTypeDoodle:
+		return 37
+	case MsgTypeContact:
+		return 38
+	case MsgTypeLink:
+		return 40
+	case MsgTypeLocation:
+		return 43
+	case MsgTypeVideo:
+		return 44
+	case MsgTypeUndo:
+		return 45
+	case MsgTypeFile:
+		return 46
+	case MsgTypeGIF:
+		return 49
+	case MsgType("chat.zinstant"), MsgType("chat.webcontent"):
+		return 52
+	case MsgType("chat.zinstant.v2"), MsgType("chat.webcontent.v2"):
+		return 61
+	default:
+		return 1
+	}
+}
+
 type LinkCard struct {
-	URL         string `json:"href"`
-	Title       string `json:"title"`
-	Description string `json:"desc"`
-	ThumbURL    string `json:"thumb"`
-	Src         string `json:"src,omitempty"`
-	MediaJSON   string `json:"params,omitempty"`
+	URL         string          `json:"href"`
+	Title       string          `json:"title"`
+	Description string          `json:"desc"`
+	ThumbURL    string          `json:"thumb"`
+	Src         string          `json:"src,omitempty"`
+	Media       json.RawMessage `json:"media,omitempty"`
+	MediaJSON   string          `json:"params,omitempty"`
+	Raw         json.RawMessage `json:"raw,omitempty"`
+}
+
+func (l *LinkCard) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Href        string          `json:"href"`
+		URL         string          `json:"url"`
+		Title       string          `json:"title"`
+		Desc        string          `json:"desc"`
+		Description string          `json:"description"`
+		Thumb       string          `json:"thumb"`
+		ThumbURL    string          `json:"thumbUrl"`
+		Src         string          `json:"src"`
+		Media       json.RawMessage `json:"media"`
+		Params      json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*l = LinkCard{
+		URL:         firstNonEmptyStr(raw.Href, raw.URL),
+		Title:       raw.Title,
+		Description: firstNonEmptyStr(raw.Desc, raw.Description),
+		ThumbURL:    firstNonEmptyStr(raw.Thumb, raw.ThumbURL),
+		Src:         raw.Src,
+	}
+	mediaTrim := bytes.TrimSpace(raw.Media)
+	if len(mediaTrim) > 0 && !bytes.Equal(mediaTrim, []byte("null")) {
+		l.Media = append(json.RawMessage(nil), mediaTrim...)
+	}
+	paramsTrim := bytes.TrimSpace(raw.Params)
+	if len(paramsTrim) > 0 && !bytes.Equal(paramsTrim, []byte("null")) {
+		var s string
+		if json.Unmarshal(paramsTrim, &s) == nil {
+			l.MediaJSON = s
+		} else {
+			l.MediaJSON = string(paramsTrim)
+		}
+		if len(l.Media) == 0 && (paramsTrim[0] == '{' || paramsTrim[0] == '[') {
+			l.Media = append(json.RawMessage(nil), paramsTrim...)
+		}
+	}
+	if l.MediaJSON == "" && len(l.Media) > 0 {
+		var s string
+		if json.Unmarshal(l.Media, &s) == nil {
+			l.MediaJSON = s
+		} else {
+			l.MediaJSON = string(l.Media)
+		}
+	}
+	return nil
 }
 
 type Attachment struct {
@@ -113,6 +238,7 @@ type Attachment struct {
 type Message struct {
 	ActionID    ID              `json:"actionId,omitempty"`
 	MsgID       ID              `json:"msgId"`
+	GlobalMsgID ID              `json:"globalMsgId,omitempty"`
 	CliMsgID    string          `json:"cliMsgId"`
 	MsgType     MsgType         `json:"msgType"`
 	UIDFrom     ID              `json:"uidFrom"`
@@ -209,8 +335,35 @@ type MediaItem struct {
 type URLSafety struct {
 	URL    string          `json:"url"`
 	Status int             `json:"status"`
-	IsSafe bool            `json:"is_safe"`
+	IsSafe bool            `json:"isSafe"`
 	Raw    json.RawMessage `json:"raw,omitempty"`
+}
+
+// UnmarshalJSON accepts both upstream camelCase ("isSafe", returned by
+// POST /api/message/scanurl cmd 12400) and snake_case ("is_safe"), with
+// bool/int/string coercion.
+func (u *URLSafety) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		URL         string          `json:"url"`
+		Status      json.RawMessage `json:"status"`
+		IsSafeCamel json.RawMessage `json:"isSafe"`
+		IsSafeSnake json.RawMessage `json:"is_safe"`
+		Raw         json.RawMessage `json:"raw"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*u = URLSafety{
+		URL:    raw.URL,
+		Status: parseModelInt(raw.Status),
+		Raw:    raw.Raw,
+	}
+	if safe, ok := parseModelBoolOK(raw.IsSafeCamel); ok {
+		u.IsSafe = safe
+	} else if safe, ok := parseModelBoolOK(raw.IsSafeSnake); ok {
+		u.IsSafe = safe
+	}
+	return nil
 }
 
 type MsgStatus struct {

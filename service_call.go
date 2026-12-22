@@ -1,9 +1,12 @@
 package zalo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"sync"
 	"time"
 
 	"github.com/kami2k1/zalo-api/internal/endpoints"
@@ -28,7 +31,71 @@ type CallServerInfo struct {
 }
 
 type CallService struct {
-	client *Client
+	client   *Client
+	ringMu   sync.Mutex
+	ringSent map[int]time.Time
+}
+
+func (s *CallService) markRingRingSent(callID int) {
+	if s == nil || callID <= 0 {
+		return
+	}
+	now := time.Now()
+	s.ringMu.Lock()
+	if s.ringSent == nil {
+		s.ringSent = make(map[int]time.Time)
+	}
+	for id, ts := range s.ringSent {
+		if now.Sub(ts) > 10*time.Minute {
+			delete(s.ringSent, id)
+		}
+	}
+	s.ringSent[callID] = now
+	s.ringMu.Unlock()
+}
+
+func (s *CallService) wasRingRingSent(callID int) bool {
+	if s == nil || callID <= 0 {
+		return false
+	}
+	now := time.Now()
+	s.ringMu.Lock()
+	defer s.ringMu.Unlock()
+	ts, ok := s.ringSent[callID]
+	if !ok {
+		return false
+	}
+	if now.Sub(ts) > 10*time.Minute {
+		delete(s.ringSent, callID)
+		return false
+	}
+	return true
+}
+
+func normalizeGroupCallStatePayload(payload map[string]any) map[string]any {
+	if payload == nil {
+		return nil
+	}
+	out := maps.Clone(payload)
+	if v, ok := out["callState"]; ok {
+		if _, hasLower := out["callstate"]; !hasLower {
+			out["callstate"] = v
+		}
+		delete(out, "callState")
+	}
+	if v, ok := out["audioState"]; ok {
+		if _, hasLower := out["audiostate"]; !hasLower {
+			out["audiostate"] = v
+		}
+		delete(out, "audioState")
+	}
+	if v, ok := out["videoState"]; ok {
+		if _, hasLower := out["videostate"]; !hasLower {
+			out["videostate"] = v
+		}
+		delete(out, "videoState")
+	}
+	return out
 }
 
 func (s *CallService) RequestCall(ctx context.Context, calleeID model.ID, callType int, callID int) (*CallServerInfo, error) {
@@ -63,17 +130,19 @@ func (s *CallService) RequestCall(ctx context.Context, calleeID model.ID, callTy
 	var parsed map[string]any
 	if json.Unmarshal(raw, &parsed) == nil {
 		if inner, ok := parsed["data"].(map[string]any); ok {
-			parsed = inner
+			maps.Copy(parsed, inner)
 		}
-		if v := fieldString(raw, "sessId", "session", "session_id", "sessionId"); v != "" {
-			info.Session = v
+		value := func(keys ...string) string {
+			for _, key := range keys {
+				if v, ok := parsed[key].(string); ok && v != "" {
+					return v
+				}
+			}
+			return ""
 		}
-		if v := fieldString(raw, "rtpAddress", "rtpIP", "rtpIp", "rtp"); v != "" {
-			info.RTPAddress = v
-		}
-		if v := fieldString(raw, "rtcpAddress", "rtcpIP", "rtcpIp", "rtcp"); v != "" {
-			info.RTCPAddress = v
-		}
+		info.Session = value("sessId", "session", "session_id", "sessionId")
+		info.RTPAddress = value("rtpAddress", "rtpIP", "rtpIp", "rtp")
+		info.RTCPAddress = value("rtcpAddress", "rtcpIP", "rtcpIp", "rtcp")
 		if servers, ok := parsed["servers"].([]any); ok && len(servers) > 0 {
 			if srv, ok := servers[0].(map[string]any); ok {
 				if info.RTPAddress == "" {
@@ -143,7 +212,7 @@ func (s *CallService) CancelCall(ctx context.Context, calleeID model.ID, callID 
 		"status":   0,
 		"imei":     identityIMEI(s.client),
 	}
-	return s.SendReply(ctx, payload)
+	return s.SendCancel(ctx, payload)
 }
 
 func (s *CallService) EndCall(ctx context.Context, calleeID model.ID, callID int) (json.RawMessage, error) {
@@ -162,7 +231,11 @@ func (s *CallService) DispatchNativeSignal(ctx context.Context, command int, raw
 	}
 	var m map[string]any
 	if len(rawData) > 0 {
-		_ = json.Unmarshal(rawData, &m)
+		dec := json.NewDecoder(bytes.NewReader(rawData))
+		dec.UseNumber()
+		if err := dec.Decode(&m); err != nil {
+			return nil, err
+		}
 	}
 	if m == nil {
 		m = map[string]any{}
@@ -199,14 +272,14 @@ func (s *CallService) DispatchNativeSignal(ctx context.Context, command int, raw
 		}
 		raw, err = s.SendRequest(ctx, payload)
 	case 407:
-		raw, err = s.SendSignal(ctx, map[string]any{
+		raw, err = s.SendRingRing(ctx, map[string]any{
 			"callerId": m["callerId"],
 			"callId":   m["callId"],
 			"status":   0,
 			"imei":     imei,
 		})
 	case 408:
-		raw, err = s.SendChange(ctx, map[string]any{
+		raw, err = s.AnswerAck(ctx, map[string]any{
 			"calleeId": m["calleeId"],
 			"callId":   m["callId"],
 			"status":   0,
@@ -230,9 +303,9 @@ func (s *CallService) DispatchNativeSignal(ctx context.Context, command int, raw
 			payload["extendData"] = ext
 			payload["subCommand"] = 3
 		}
-		raw, err = s.SendCancel(ctx, payload)
+		raw, err = s.Answer(ctx, payload)
 	case 405:
-		raw, err = s.SendReply(ctx, map[string]any{
+		raw, err = s.SendCancel(ctx, map[string]any{
 			"callerId": m["toId"],
 			"callId":   m["callId"],
 			"callType": m["callType"],
@@ -240,7 +313,7 @@ func (s *CallService) DispatchNativeSignal(ctx context.Context, command int, raw
 			"imei":     imei,
 		})
 	case 406:
-		raw, err = s.SendUpdateChange(ctx, map[string]any{
+		raw, err = s.LogEndCall(ctx, map[string]any{
 			"call_id":    m["callId"],
 			"partner_id": m["partnerId"],
 			"status":     m["status"],
@@ -257,13 +330,13 @@ func (s *CallService) DispatchNativeSignal(ctx context.Context, command int, raw
 			"imei":   imei,
 		})
 	case 411:
-		raw, err = s.SendOSRequest(ctx, map[string]any{"toId": m["toId"]})
+		raw, err = s.HoldReq(ctx, map[string]any{"toId": m["toId"]})
 	case 412:
-		raw, err = s.SendCheck(ctx, map[string]any{"toId": m["toId"]})
+		raw, err = s.HoldResp(ctx, map[string]any{"toId": m["toId"]})
 	case 413:
-		raw, err = s.SendCallback(ctx, map[string]any{"toId": m["toId"]})
+		raw, err = s.UnholdReq(ctx, map[string]any{"toId": m["toId"]})
 	case 414:
-		raw, err = s.SendFeedback(ctx, map[string]any{"toId": m["toId"]})
+		raw, err = s.UnholdResp(ctx, map[string]any{"toId": m["toId"]})
 	case 12006:
 		raw, err = s.GetInfo(ctx, map[string]any{
 			"calleeId": m["calleeId"],
@@ -273,7 +346,7 @@ func (s *CallService) DispatchNativeSignal(ctx context.Context, command int, raw
 			"data":     m["data"],
 		})
 	case 12064:
-		raw, err = s.GroupCallFeedback(ctx, map[string]any{
+		raw, err = s.RequestShareScreen(ctx, map[string]any{
 			"uidTo":  m["uidTo"],
 			"callId": m["callId"],
 			"status": m["status"],
@@ -299,19 +372,25 @@ func (s *CallService) SendRequest(ctx context.Context, payload map[string]any) (
 	return s.getCall(ctx, "/api/voicecall/request", 11301, payload)
 }
 
-func (s *CallService) SendSignal(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
-	return s.getCall(ctx, "/api/voicecall/ringring", 11302, payload)
+func (s *CallService) SendRingRing(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+	raw, err := s.getCall(ctx, "/api/voicecall/ringring", 11302, payload)
+	if err == nil && payload != nil {
+		if callID := mapInt(payload, "callId", "call_id"); callID > 0 {
+			s.markRingRingSent(callID)
+		}
+	}
+	return raw, err
 }
 
-func (s *CallService) SendCancel(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) Answer(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/answer", 11303, payload)
 }
 
-func (s *CallService) SendChange(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) AnswerAck(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/answerack", 11304, payload)
 }
 
-func (s *CallService) SendReply(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) SendCancel(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/cancel", 11305, payload)
 }
 
@@ -319,23 +398,23 @@ func (s *CallService) SendFinish(ctx context.Context, payload map[string]any) (j
 	return s.getCall(ctx, "/api/voicecall/endcall", 11306, payload)
 }
 
-func (s *CallService) SendOSRequest(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) HoldReq(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/holdreq", 11307, payload)
 }
 
-func (s *CallService) SendCheck(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) HoldResp(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/holdresp", 11308, payload)
 }
 
-func (s *CallService) SendCallback(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) UnholdReq(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/unholdreq", 11309, payload)
 }
 
-func (s *CallService) SendFeedback(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) UnholdResp(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/unholdresp", 11310, payload)
 }
 
-func (s *CallService) SendUpdateChange(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) LogEndCall(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/logendcall", 11311, payload)
 }
 
@@ -343,15 +422,15 @@ func (s *CallService) GetInfo(ctx context.Context, payload map[string]any) (json
 	return s.getCall(ctx, "/api/voicecall/conf", 12006, payload)
 }
 
-func (s *CallService) SendNotif(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
-	return s.getCall(ctx, "/api/voicecall/group/join", 12043, payload)
+func (s *CallService) GroupCallJoin(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+	return s.getCall(ctx, "/api/voicecall/group/join", 12043, normalizeGroupCallStatePayload(payload))
 }
 
-func (s *CallService) SendRingRing(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
-	return s.getCall(ctx, "/api/voicecall/group/sharescreen", 12044, payload)
+func (s *CallService) GroupCallShareScreen(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+	return s.getCall(ctx, "/api/voicecall/group/sharescreen", 12044, normalizeGroupCallStatePayload(payload))
 }
 
-func (s *CallService) SendSubSignal(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) RequestAudioToVideo(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/requestaudio2video", 12056, payload)
 }
 
@@ -359,51 +438,51 @@ func (s *CallService) GroupCallRequest(ctx context.Context, payload map[string]a
 	return s.getCall(ctx, "/api/voicecall/group/requestcall", 12433, payload)
 }
 
-func (s *CallService) GroupCallCancel(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallStart(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/request", 12434, payload)
 }
 
-func (s *CallService) GroupCallReply(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallInvite(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/adduser", 12435, payload)
 }
 
-func (s *CallService) GroupCallFinish(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallReply(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/answer", 12436, payload)
 }
 
-func (s *CallService) GroupCallPing(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallCancel(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/cancel", 12437, payload)
 }
 
-func (s *CallService) GroupCallInfo(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallEnd(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/endcall", 12438, payload)
 }
 
-func (s *CallService) GroupCallInvite(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallRingRing(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/ringring", 12439, payload)
 }
 
-func (s *CallService) GroupCallFeedback(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) RequestShareScreen(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/requestsharescreen", 12064, payload)
 }
 
-func (s *CallService) GroupCallGetAll(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
-	return s.getCall(ctx, "/api/voicecall/group/ping", 12097, payload)
+func (s *CallService) GroupCallPing(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+	return s.getCall(ctx, "/api/voicecall/group/ping", 12097, normalizeGroupCallStatePayload(payload))
 }
 
-func (s *CallService) GroupCallHostCmd(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
-	return s.getCall(ctx, "/api/voicecall/group/broadcast", 12098, payload)
+func (s *CallService) GroupCallBroadcast(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+	return s.getCall(ctx, "/api/voicecall/group/broadcast", 12098, normalizeGroupCallStatePayload(payload))
 }
 
-func (s *CallService) GroupCallJoinByLink(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallInfo(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/state", 12445, payload)
 }
 
-func (s *CallService) GroupCallInfoByLink(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallFinish(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/finish", 12446, payload)
 }
 
-func (s *CallService) GroupCallVerifyByLink(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
+func (s *CallService) GroupCallNotify(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	return s.getCall(ctx, "/api/voicecall/group/notify", 12447, payload)
 }
 
@@ -415,26 +494,10 @@ func (s *CallService) getCall(ctx context.Context, path string, cmd int, payload
 		payload = map[string]any{}
 	}
 	if payload["imei"] == nil {
+		payload = maps.Clone(payload)
 		payload["imei"] = identityIMEI(s.client)
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainVoiceCall, path, cmd, payload, nil)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkEnvelope(env, cmd); err != nil {
-		return nil, err
-	}
-	return env.Data, nil
-}
-
-func (s *CallService) postCall(ctx context.Context, path string, cmd int, payload map[string]any) (json.RawMessage, error) {
-	if s == nil || s.client == nil {
-		return nil, errors.New("zalo: call service is unavailable")
-	}
-	if payload == nil {
-		payload = map[string]any{}
-	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainVoiceCall, path, cmd, payload, nil)
 	if err != nil {
 		return nil, err
 	}

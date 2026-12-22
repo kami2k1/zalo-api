@@ -32,3 +32,101 @@ func TestMessageWireUnmarshalAttachmentContent(t *testing.T) {
 		t.Fatalf("message content = %+v", got)
 	}
 }
+
+func TestMsgTypePCCliMsgTypeAndLegacyCompat(t *testing.T) {
+	cases := []struct {
+		typ    MsgType
+		legacy int
+		pc     int
+	}{
+		{MsgTypeText, 1, 1},
+		{MsgTypeVoice, 3, 31},
+		{MsgTypePhoto, 2, 32},
+		{MsgTypeSticker, 4, 36},
+		{MsgType("chat.doodle"), 1, 37},
+		{MsgTypeContact, 17, 38},
+		{MsgTypeLink, 1, 40},
+		{MsgTypeLocation, 6, 43},
+		{MsgTypeVideo, 5, 44},
+		{MsgTypeUndo, 1, 45},
+		{MsgTypeFile, 19, 46},
+		{MsgTypeGIF, 7, 49},
+	}
+	for _, tc := range cases {
+		if got := tc.typ.CliMsgType(); got != tc.legacy {
+			t.Errorf("%s.CliMsgType() = %d, want legacy %d", tc.typ, got, tc.legacy)
+		}
+		if got := tc.typ.PCCliMsgType(); got != tc.pc {
+			t.Errorf("%s.PCCliMsgType() = %d, want PC %d", tc.typ, got, tc.pc)
+		}
+	}
+}
+
+func TestMsgTypeReactionMsgTypeMatchesZaloPC(t *testing.T) {
+	cases := []struct {
+		typ  MsgType
+		want int
+	}{
+		{MsgTypeText, 1},
+		{MsgTypePhoto, 2},
+		{MsgTypeVoice, 3},
+		{MsgTypeSticker, 4},
+		{MsgTypeDoodle, 5},
+		{MsgTypeContact, 6},
+		{MsgTypeGIF, 7},
+		{MsgTypeLocation, 17},
+		{MsgTypeVideo, 18},
+		{MsgTypeFile, 19},
+		{MsgTypeUndo, 20},
+		{MsgTypeOA, 21},
+		{MsgType("unknown"), 1},
+	}
+	for _, tc := range cases {
+		if got := tc.typ.ReactionMsgType(); got != tc.want {
+			t.Errorf("%s.ReactionMsgType() = %d, want %d", tc.typ, got, tc.want)
+		}
+	}
+}
+
+func TestMessageWireOAArrayPayloadDecodesCleanly(t *testing.T) {
+	raw := []byte(`{
+		"msgId": "9007199254741234",
+		"cliMsgId": "1734567890",
+		"msgType": "chat.list.action",
+		"uidFrom": "333444",
+		"idTo": "999",
+		"ts": "1734567890123",
+		"content": [
+			{"type":"l.a.item","title":"Item 1"},
+			{"type":"l.a.header.full","title":"\uD83D\uDCB3 \u0110\u1EB7c quy\u1EC1n tr\u1ECDn \u0111\u1EDDi","thumb":"https://img.example/oa.jpg","href":"https://vib.com.vn"}
+		]
+	}`)
+	var msg Message
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal OA array message: %v", err)
+	}
+	wantTitle := "💳 Đặc quyền trọn đời"
+	if msg.Content != wantTitle {
+		t.Fatalf("Content = %q, want %q", msg.Content, wantTitle)
+	}
+	if msg.Attachment == nil || msg.Attachment.Thumb != "https://img.example/oa.jpg" || msg.Attachment.Href != "https://vib.com.vn" {
+		t.Fatalf("unexpected OA attachment: %+v", msg.Attachment)
+	}
+	if len(msg.RawContent) == 0 || msg.RawContent[0] != '[' {
+		t.Fatalf("expected RawContent to preserve original JSON array, got %s", msg.RawContent)
+	}
+
+	// Empty array or null content must not leak raw JSON strings into Content.
+	for _, wire := range []string{
+		`{"msgId":"1","msgType":"chat.list.action","content":[]}`,
+		`{"msgId":"2","msgType":"webchat","content":null}`,
+	} {
+		var m Message
+		if err := json.Unmarshal([]byte(wire), &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Content != "" {
+			t.Errorf("wire %s leaked Content=%q", wire, m.Content)
+		}
+	}
+}

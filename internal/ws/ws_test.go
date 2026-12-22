@@ -42,6 +42,27 @@ func TestDecodeFrameRejectsShortHeader(t *testing.T) {
 	}
 }
 
+func TestPlainReplyPreservesControlAndErrorFields(t *testing.T) {
+	var got []byte
+	conn := &Conn{config: Config{OnFrame: func(_ Frame, payload []byte) { got = payload }}}
+	for _, body := range []string{
+		`{"act":"typing","data":{"uid":"42"}}`,
+		`{"act_type":"photo_success","fileId":42,"data":{"hdUrl":"image"}}`,
+		`{"reqId":"abc","data":{"url":"image"}}`,
+		`{"error_code":-8,"data":{"reqId":"abc"}}`,
+		`{"error":-9,"data":{"reqId":"abc"}}`,
+		`{"err":-10,"data":{"reqId":"abc"}}`,
+	} {
+		got = nil
+		if err := conn.handleFrame(Frame{Version: 1, Cmd: 601, Body: []byte(body)}); err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != body {
+			t.Errorf("got %s, want %s", got, body)
+		}
+	}
+}
+
 func TestEncodePingMatchesProtocol(t *testing.T) {
 	const eventID int64 = 1700000000123
 	data, err := EncodePing(eventID)
@@ -185,6 +206,10 @@ func TestSocketURLAndPollLanguage(t *testing.T) {
 }
 
 func TestWebSocketListenerAuthPingAndReconnect(t *testing.T) {
+	// Stop on the second authenticated ping. A busy CI host may take more
+	// than a few ping intervals just to schedule its two TLS handshakes.
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	keyB64 := base64.StdEncoding.EncodeToString(key)
 	var connections int
@@ -230,7 +255,8 @@ func TestWebSocketListenerAuthPingAndReconnect(t *testing.T) {
 			_ = conn.Close(websocket.StatusInternalError, "test reconnect")
 			return
 		}
-		<-r.Context().Done()
+		cancel()
+		_ = conn.CloseNow()
 	}))
 	defer server.Close()
 	jar, err := httpclient.NewSessionJar()
@@ -249,21 +275,205 @@ func TestWebSocketListenerAuthPingAndReconnect(t *testing.T) {
 		ReconnectMax:   10 * time.Millisecond,
 	}
 	var connected int
-	cfg.OnConnected = func(_ string, _ bool) { mu.Lock(); connected++; mu.Unlock() }
+	cfg.OnConnected = func(_ string, reconnected bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if reconnected != (connected > 0) {
+			t.Error("unexpected reconnect flag")
+		}
+		connected++
+	}
 	connection, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-	defer cancel()
 	err = connection.Run(ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
+	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run error=%v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if connections < 2 || connected < 2 {
 		t.Fatalf("connections=%d connected=%d", connections, connected)
+	}
+}
+
+func TestWebSocketIdleTimeoutAndEndpointRotation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	keyB64 := base64.StdEncoding.EncodeToString(key)
+	var mu sync.Mutex
+	var paths []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		status := []byte(`{"error_code":0,"data":{"qCmds":[],"ctrl_qCmds":[]}}`)
+		nonce := []byte("1234567890abcdef")
+		aad := []byte("abcdef1234567890")
+		block, _ := aes.NewCipher(key)
+		gcm, _ := cipherMode(block)
+		sealed := gcm.Seal(nil, nonce, status, aad)
+		packet := append(append(append([]byte{}, nonce...), aad...), sealed...)
+		outer, _ := json.Marshal(map[string]any{
+			"error_code": 0,
+			"key":        keyB64,
+			"encrypt":    EncryptTypeDecryptOnly,
+			"data":       base64.StdEncoding.EncodeToString(packet),
+		})
+		if err := conn.Write(r.Context(), websocket.MessageBinary, EncodeFrame(Frame{Version: 1, Cmd: CmdAuthen, Body: outer})); err != nil {
+			return
+		}
+		// Read without replying so the client hits its idle timeout and
+		// the handler exits when the upgraded connection closes.
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	jar, err := httpclient.NewSessionJar()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsBase := "wss" + strings.TrimPrefix(server.URL, "https")
+	cfg := Config{
+		URLProvider: func(attempt int) string {
+			if attempt == 0 {
+				return wsBase + "/ws1"
+			}
+			return wsBase + "/ws2"
+		},
+		HTTPClient:      server.Client(),
+		Jar:             jar,
+		Cipher:          crypto.NewWSCipher(),
+		PingInterval:    15 * time.Millisecond,
+		ReadIdleTimeout: 35 * time.Millisecond,
+		AuthTimeout:     time.Second,
+		ConnectTimeout:  time.Second,
+		ReconnectMin:    10 * time.Millisecond,
+		ReconnectMax:    20 * time.Millisecond,
+		OnConnected: func(endpoint string, reconnected bool) {
+			if reconnected && strings.Contains(endpoint, "/ws2") {
+				cancel()
+			}
+		},
+	}
+	connection, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := connection.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected a successful reconnect, got %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) < 2 {
+		t.Fatalf("expected idle timeout reconnect, got paths=%v", paths)
+	}
+	if paths[0] != "/ws1" || paths[1] != "/ws2" {
+		t.Fatalf("expected endpoint rotation /ws1 -> /ws2, got %v", paths)
+	}
+}
+
+func TestImmediateInitialPingAndPingActivePlainFrame(t *testing.T) {
+	// 1. handleFrame routes CmdPingActive plain replies and CmdPing SubKeepActive,
+	// while silently consuming standard CmdPing SubKeepAlive.
+	var emitted []Frame
+	var payloads [][]byte
+	conn := &Conn{config: Config{OnFrame: func(f Frame, p []byte) {
+		emitted = append(emitted, f)
+		payloads = append(payloads, p)
+	}}}
+	if err := conn.handleFrame(Frame{Version: 1, Cmd: CmdPing, SubCmd: SubKeepAlive, Body: []byte(`{"error_code":0}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(emitted) != 0 {
+		t.Fatalf("expected SubKeepAlive ping to be dropped, got %+v", emitted)
+	}
+	if err := conn.handleFrame(Frame{Version: 1, Cmd: CmdPing, SubCmd: SubKeepActive, Body: []byte(`{"error_code":0,"data":{"ok":true}}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.handleFrame(Frame{Version: 1, Cmd: CmdPingActive, SubCmd: SubKeepAlive, Body: []byte(`{"error_code":0,"data":""}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(emitted) != 2 || emitted[0].Cmd != CmdPing || emitted[0].SubCmd != SubKeepActive || emitted[1].Cmd != CmdPingActive || string(payloads[1]) != `{"error_code":0,"data":""}` {
+		t.Fatalf("unexpected emitted frames: %+v payloads=%q", emitted, payloads)
+	}
+
+	// 2. Immediate initial WS ping fires right after AUTHEN even with long PingInterval.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	keyB64 := base64.StdEncoding.EncodeToString(key)
+	pingSeen := make(chan Frame, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			t.Errorf("accept: %v", err)
+			return
+		}
+		defer wsConn.Close(websocket.StatusNormalClosure, "")
+		status := []byte(`{"error_code":0,"data":{"qCmds":[],"ctrl_qCmds":[]}}`)
+		nonce := []byte("1234567890abcdef")
+		aad := []byte("abcdef1234567890")
+		block, _ := aes.NewCipher(key)
+		gcm, _ := cipherMode(block)
+		sealed := gcm.Seal(nil, nonce, status, aad)
+		packet := append(append(append([]byte{}, nonce...), aad...), sealed...)
+		outer, _ := json.Marshal(map[string]any{
+			"error_code": 0,
+			"key":        keyB64,
+			"encrypt":    EncryptTypeDecryptOnly,
+			"data":       base64.StdEncoding.EncodeToString(packet),
+		})
+		if err := wsConn.Write(r.Context(), websocket.MessageBinary, EncodeFrame(Frame{Version: 1, Cmd: CmdAuthen, Body: outer})); err != nil {
+			return
+		}
+		_, raw, err := wsConn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if f, err := DecodeFrame(raw); err == nil {
+			pingSeen <- f
+		}
+		cancel()
+	}))
+	defer server.Close()
+
+	jar, err := httpclient.NewSessionJar()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(Config{
+		URL:            "wss" + strings.TrimPrefix(server.URL, "https") + "/ws",
+		HTTPClient:     server.Client(),
+		Jar:            jar,
+		Cipher:         crypto.NewWSCipher(),
+		PingInterval:   30 * time.Second, // Must NOT wait 30s for first ping!
+		AuthTimeout:    time.Second,
+		ConnectTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Run(ctx)
+	select {
+	case f := <-pingSeen:
+		if f.Cmd != CmdPing || f.SubCmd != SubKeepAlive {
+			t.Fatalf("unexpected initial ping frame: %+v", f)
+		}
+	default:
+		t.Fatal("expected immediate initial WS ping right after AUTHEN")
 	}
 }
 

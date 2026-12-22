@@ -19,19 +19,39 @@ import (
 )
 
 const (
-	DefaultVersion      uint8  = 1
-	CmdAuthen           uint16 = 1
-	CmdPing             uint16 = 2
-	SubKeepAlive        uint8  = 1
-	CmdPushOneOne       uint16 = 501
-	CmdPushGroup        uint16 = 521
-	CmdHasMessage       uint16 = 533
-	CmdPushMissMessage  uint16 = 534
-	CmdOfflineAckOneOne uint16 = 518
-	CmdOfflineAckGroup  uint16 = 519
-	CmdGetMessage       uint16 = 570
-	CmdAckOneOne        uint16 = 557
-	CmdAckGroup         uint16 = 558
+	DefaultVersion             uint8  = 1
+	CmdAuthen                  uint16 = 1
+	CmdPing                    uint16 = 2
+	CmdPingActive              uint16 = 4
+	SubKeepAlive               uint8  = 1
+	SubKeepActive              uint8  = 2
+	CmdPushOneOne              uint16 = 501
+	CmdOfflineOneOne           uint16 = 510
+	CmdOfflineGroup            uint16 = 511
+	CmdOfflineE2EEOneOne       uint16 = 513
+	CmdOfflineE2EEGroupMsg     uint16 = 514
+	CmdOfflineE2EEWeb          uint16 = 515
+	CmdOfflineE2EESession      uint16 = 516
+	CmdOfflineE2EESessionWeb   uint16 = 517
+	CmdOfflineAckOneOne        uint16 = 518
+	CmdOfflineAckGroup         uint16 = 519
+	CmdPushGroup               uint16 = 521
+	CmdHasMessage              uint16 = 533
+	CmdPushMissMessage         uint16 = 534
+	CmdAckOneOne               uint16 = 557
+	CmdAckGroup                uint16 = 558
+	CmdGetMessage              uint16 = 570
+	CmdSyncMessageRequest      uint16 = 590
+	CmdSyncMessageAckDelete    uint16 = 591
+	CmdSyncMessageMobileWakeUp uint16 = 592
+	CmdOfflineControl          uint16 = 603
+	CmdOfflineVoIP             uint16 = 604
+	CmdOfflineReactOneOne      uint16 = 610
+	CmdOfflineReactGroup       uint16 = 611
+	CmdOfflineBackupOneOne     uint16 = 710
+	CmdOfflineBackupGroup      uint16 = 711
+	CmdOfflineBackupE2EEOneOne uint16 = 713
+	CmdOfflineBackupE2EEWeb    uint16 = 715
 )
 
 const (

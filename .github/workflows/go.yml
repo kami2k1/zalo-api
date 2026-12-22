@@ -1,0 +1,38 @@
+name: Go
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            signal/go.sum
+      - run: go mod verify
+      - run: go -C signal mod verify
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go -C signal vet ./...
+      - run: go test -count=1 -timeout=120s -cover ./...
+      - run: go -C signal test -count=1 -cover ./...
+      - if: runner.os == 'Linux'
+        run: |
+          test -z "$(gofmt -l .)"
+          go run ./internal/cmd/apidoc
+          git diff --exit-code -- docs/API_REFERENCE.md
+      - if: runner.os == 'Linux'
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go test -race -count=1 -timeout=120s ./...
+          go -C signal test -race -count=1 ./...

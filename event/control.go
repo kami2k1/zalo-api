@@ -35,15 +35,15 @@ type EventMember struct {
 }
 
 type GroupControl struct {
-	Type        GroupEventType  `json:"type"`
-	SubType     string          `json:"subType,omitempty"`
-	GroupID     model.ID        `json:"groupId"`
-	GroupName   string          `json:"groupName,omitempty"`
-	CreatorID   model.ID        `json:"creatorId,omitempty"`
-	SourceID    model.ID        `json:"sourceId,omitempty"`
-	UpdateMembers []EventMember `json:"updateMembers,omitempty"`
-	Timestamp   time.Time       `json:"timestamp"`
-	Raw         json.RawMessage `json:"raw,omitempty"`
+	Type          GroupEventType  `json:"type"`
+	SubType       string          `json:"subType,omitempty"`
+	GroupID       model.ID        `json:"groupId"`
+	GroupName     string          `json:"groupName,omitempty"`
+	CreatorID     model.ID        `json:"creatorId,omitempty"`
+	SourceID      model.ID        `json:"sourceId,omitempty"`
+	UpdateMembers []EventMember   `json:"updateMembers,omitempty"`
+	Timestamp     time.Time       `json:"timestamp"`
+	Raw           json.RawMessage `json:"raw,omitempty"`
 }
 
 type FriendEventType string
@@ -100,4 +100,15 @@ type CallSignal struct {
 	GroupID  model.ID        `json:"groupId,omitempty"`
 	Data     json.RawMessage `json:"data,omitempty"`
 	Raw      json.RawMessage `json:"raw,omitempty"`
+}
+
+// ControlEvent carries decoded WebSocket control items (cmd 600..603) such as
+// voice2text, translate, mute, conv_settings, my_settings, and transfer/backup controls.
+type ControlEvent struct {
+	Cmd     uint16          `json:"cmd"`
+	SubCmd  uint8           `json:"subCmd"`
+	Action  string          `json:"act,omitempty"`
+	ActType string          `json:"act_type,omitempty"`
+	Data    json.RawMessage `json:"data,omitempty"`
+	Raw     json.RawMessage `json:"raw,omitempty"`
 }

@@ -27,9 +27,36 @@ import (
 	"github.com/kami2k1/zalo-api/model"
 )
 
+type botOptions struct {
+	allowCalls bool
+	autoAnswer bool
+	autoFriend bool
+}
+
+func (o *botOptions) register(fs *flag.FlagSet) {
+	fs.BoolVar(&o.allowCalls, "allow-calls", false, "enable outbound call commands")
+	fs.BoolVar(&o.autoAnswer, "auto-answer", false, "answer incoming calls and play configured media")
+	fs.BoolVar(&o.autoFriend, "auto-friend", false, "accept friend requests and send a welcome message")
+}
+
+func (o botOptions) commands() string {
+	commands := "!ping, !me, !quote, !heart, !undo, !sticker, !card, !forward, !img, !audio, !voice"
+	if o.allowCalls {
+		commands += ", !call, !videocall, !videocall2"
+	}
+	return commands
+}
+
+func (o botOptions) acceptFriend(ev event.FriendControl) bool {
+	return o.autoFriend && !ev.UID.IsEmpty() &&
+		(ev.Type == event.FriendRequestReceived || ev.Action == "req" || ev.Action == "fr_req")
+}
+
 func main() {
 	sessionPath := flag.String("session", "session.json", "path to session.json")
 	qrPath := flag.String("qr", "login-qr.png", "path to save QR PNG if login is needed")
+	var opts botOptions
+	opts.register(flag.CommandLine)
 	flag.Parse()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -62,64 +89,52 @@ func main() {
 	}
 
 	client.Handle.OnConnected(func(_ context.Context, ev event.Connected) {
-		log.Printf("[bot] WebSocket connected: %s (reconnected=%t)", ev.Endpoint, ev.Reconnected)
-		zalo.WarmMediaCache(zalo.MediaCallConfig{IsVideo: true, Playlist: callPlaylist(), VideoAspect: "auto"})
-		zalo.WarmMediaCache(zalo.MediaCallConfig{IsVideo: true, Playlist: callPlaylistDir("16x9"), VideoAspect: "auto"})
-		log.Printf("[bot] Lệnh hỗ trợ: !ping, !me, !quote, !heart, !undo, !sticker, !card, !forward, !img, !audio, !voice, !call, !videocall, !videocall2")
+		log.Printf("[bot] WebSocket connected (reconnected=%t)", ev.Reconnected)
+		if opts.autoAnswer || opts.allowCalls {
+			zalo.WarmMediaCache(zalo.MediaCallConfig{IsVideo: true, Playlist: callPlaylist(), VideoAspect: "auto"})
+			zalo.WarmMediaCache(zalo.MediaCallConfig{IsVideo: true, Playlist: callPlaylistDir("16x9"), VideoAspect: "auto"})
+		}
+		log.Printf("[bot] Lệnh hỗ trợ: %s", opts.commands())
 	})
 
 	client.Handle.OnCallSignal(func(_ context.Context, sig event.CallSignal) {
-		data := string(sig.Data)
-		if len(data) > 700 {
-			data = data[:700] + "..."
-		}
-		log.Printf("[call-signal] act=%s cmd=%d sub=%d callId=%d caller=%s callee=%s data=%s", sig.Action, sig.Cmd, sig.SubCmd, sig.CallID, sig.CallerID, sig.CalleeID, data)
+		log.Printf("[call-signal] act=%s cmd=%d sub=%d", sig.Action, sig.Cmd, sig.SubCmd)
 	})
 
-	client.Call.AutoAnswerMediaCalls(ctx, zalo.AutoAnswerOptions{
-		Config: func(ic *zalo.IncomingCall) zalo.MediaCallConfig {
-			playlist := callPlaylist()
-			return zalo.MediaCallConfig{
-				CalleeID:    ic.CallerID,
-				IsVideo:     ic.IsVideo,
-				Playlist:    playlist,
-				VideoAspect: "auto",
-				LoopMedia:   true,
-				OnLog: func(tag string, msg string) {
-					log.Printf("[callee-%d-%s] %s", ic.CallID, tag, msg)
-				},
-				OnAnswered: func(cid int) {
-					log.Printf("[callee-%d] cuộc gọi đã bắt máy & đang stream", cid)
-				},
-				OnEnded: func(cid int, reason string) {
-					log.Printf("[callee-%d] cuộc gọi kết thúc: reason=%s", cid, reason)
-				},
-			}
-		},
-		OnError: func(ic *zalo.IncomingCall, err error) {
-			log.Printf("[callee-%d] lỗi nhận cuộc gọi: %v", ic.CallID, err)
-		},
-		OnSession: func(ic *zalo.IncomingCall, sess *zalo.MediaCallSession) {
-			log.Printf("[callee-%d] đã chấp nhận cuộc gọi từ %s (video=%v)", ic.CallID, ic.CallerID, ic.IsVideo)
-		},
-	})
-
-	client.Handle.OnRawFrame(func(_ context.Context, rf event.RawFrame) {
-		p := string(rf.Payload)
-		if strings.Contains(p, "req") || strings.Contains(p, "friend") || strings.Contains(p, "fr_") || rf.Cmd == 601 || rf.Cmd == 600 {
-			if len(p) > 300 {
-				p = p[:300] + "..."
-			}
-			log.Printf("[raw-frame] cmd=%d subCmd=%d payload=%s", rf.Cmd, rf.SubCmd, p)
-		}
-	})
-
+	if opts.autoAnswer {
+		client.Call.AutoAnswerMediaCalls(ctx, zalo.AutoAnswerOptions{
+			Config: func(ic *zalo.IncomingCall) zalo.MediaCallConfig {
+				playlist := callPlaylist()
+				return zalo.MediaCallConfig{
+					CalleeID:    ic.CallerID,
+					IsVideo:     ic.IsVideo,
+					Playlist:    playlist,
+					VideoAspect: "auto",
+					LoopMedia:   true,
+					OnLog: func(tag string, msg string) {
+						log.Printf("[callee-%d-%s] %s", ic.CallID, tag, msg)
+					},
+					OnAnswered: func(cid int) {
+						log.Printf("[callee-%d] cuộc gọi đã bắt máy & đang stream", cid)
+					},
+					OnEnded: func(cid int, reason string) {
+						log.Printf("[callee-%d] cuộc gọi kết thúc: reason=%s", cid, reason)
+					},
+				}
+			},
+			OnError: func(ic *zalo.IncomingCall, err error) {
+				log.Printf("[callee-%d] lỗi nhận cuộc gọi: %v", ic.CallID, err)
+			},
+			OnSession: func(ic *zalo.IncomingCall, sess *zalo.MediaCallSession) {
+				log.Printf("[callee-%d] đã chấp nhận cuộc gọi từ %s (video=%v)", ic.CallID, ic.CallerID, ic.IsVideo)
+			},
+		})
+	}
 	client.Handle.OnFriendControl(func(ctx context.Context, ev event.FriendControl) {
-		log.Printf("[friend-event] type=%s act=%s uid=%s msg=%q", ev.Type, ev.Action, ev.UID, ev.Message)
-		if ev.Type == event.FriendRequestReceived || ev.Action == "req" || ev.Action == "fr_req" {
+		if opts.acceptFriend(ev) {
 			log.Printf("[friend] nhận lời mời kết bạn từ %s, đang đồng ý...", ev.UID)
 			go func(uid model.ID) {
-				reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				defer cancel()
 				if err := client.Friend.Accept(reqCtx, uid); err != nil {
 					log.Printf("[friend] lỗi đồng ý kết bạn %s: %v", uid, err)
@@ -128,7 +143,7 @@ func main() {
 				log.Printf("[friend] đã tự động đồng ý kết bạn thành công với %s", uid)
 				_, _ = client.Message.SendText(reqCtx, zalo.SendTextReq{
 					ToUID: uid,
-					Text:  "Chào bạn! Bot đã tự động chấp nhận lời mời kết bạn. Bạn có thể gọi video hoặc nhắn tin để test bot nhé!",
+					Text:  "Chào bạn! Bot đã tự động chấp nhận lời mời kết bạn. Bạn có thể nhắn !ping để thử bot.",
 				})
 			}(ev.UID)
 		}
@@ -140,7 +155,6 @@ func main() {
 
 	client.Handle.On(func(ctx context.Context, m event.Message) {
 		text := strings.TrimSpace(m.Content)
-		log.Printf("[msg 1-1] from=%s to=%s self=%t type=%s text=%q", m.UIDFrom, m.IDTo, m.IsSelf, m.MsgType, text)
 		targetUID := m.UIDFrom
 		if m.IsSelf && !m.IDTo.IsEmpty() {
 			targetUID = m.IDTo
@@ -319,6 +333,9 @@ func main() {
 				log.Printf("[bot] sent voice message (msgId=%s)", res.MsgID)
 			}
 		case "!call", "!videocall", "!videocall2":
+			if !opts.allowCalls || m.IsSelf || targetUID.IsEmpty() {
+				return
+			}
 			go func() {
 				isVid := text != "!call"
 				playlist := callPlaylist()
@@ -365,7 +382,6 @@ func main() {
 
 	client.Handle.On(func(ctx context.Context, m event.GroupMessage) {
 		text := strings.TrimSpace(m.Content)
-		log.Printf("[msg group] group=%s from=%s self=%t type=%s text=%q", m.GroupID, m.UIDFrom, m.IsSelf, m.MsgType, text)
 		switch text {
 		case "!id":
 			res, err := client.Group.SendText(ctx, zalo.GroupTextReq{
@@ -403,14 +419,6 @@ func main() {
 				log.Printf("[bot] replied group %s (msgId=%s, cliDiff=%dms, srvDiff=%dms, apiRTT=%dms)", latencyText, res.MsgID, inboundClient, serverDiff, roundTrip)
 			}
 		}
-	})
-
-	client.Handle.On(func(_ context.Context, t event.Typing) {
-		log.Printf("[typing] uid=%s group=%s isGroup=%t", t.UID, t.GroupID, t.IsGroup)
-	})
-
-	client.Handle.On(func(_ context.Context, r event.Reaction) {
-		log.Printf("[reaction] msgId=%s icon=%s", r.MsgID, r.Icon)
 	})
 
 	client.Handle.On(func(_ context.Context, err error) {

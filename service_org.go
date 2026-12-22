@@ -81,6 +81,76 @@ func (s *LabelService) Update(ctx context.Context, labels []model.Label, version
 	return env.Data, nil
 }
 
+func (s *LabelService) manage(ctx context.Context, path string, cmd int, params map[string]any) (json.RawMessage, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: label service is unavailable")
+	}
+	for _, name := range []string{"labelInfo", "lsLabelInfo"} {
+		if info, ok := params[name]; ok {
+			data, err := json.Marshal(info)
+			if err != nil {
+				return nil, err
+			}
+			params[name] = string(data)
+		}
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainLabel, "/api/convlabel/manage/"+path, cmd, params, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnvelope(env, cmd); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (s *LabelService) Create(ctx context.Context, label model.Label) (json.RawMessage, error) {
+	if label.Text == "" {
+		return nil, errors.New("zalo: label text required")
+	}
+	info := map[string]any{"text": label.Text, "color": label.Color}
+	if label.Emoji != "" {
+		info["emoji"] = label.Emoji
+	}
+	return s.manage(ctx, "add", 12163, map[string]any{"labelInfo": info, "add": append([]string{}, label.Conversations...)})
+}
+
+// Assign applies membership changes to an existing label, preserving its text, color and position.
+func (s *LabelService) Assign(ctx context.Context, label model.Label, add, remove []string) (json.RawMessage, error) {
+	if label.ID <= 0 || label.Text == "" {
+		return nil, errors.New("zalo: existing label ID and text required")
+	}
+	info := map[string]any{"id": label.ID, "text": label.Text, "color": label.Color, "offset": label.Offset}
+	return s.manage(ctx, "update", 12164, map[string]any{"labelInfo": info, "add": append([]string{}, add...), "remove": append([]string{}, remove...)})
+}
+
+func (s *LabelService) Delete(ctx context.Context, ids []int) (json.RawMessage, error) {
+	if len(ids) == 0 {
+		return nil, errors.New("zalo: label IDs required")
+	}
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, errors.New("zalo: invalid label ID")
+		}
+	}
+	return s.manage(ctx, "delete", 12165, map[string]any{"labelIds": ids})
+}
+
+// Reorder sends each label's explicit Offset.
+func (s *LabelService) Reorder(ctx context.Context, labels []model.Label) (json.RawMessage, error) {
+	if len(labels) == 0 {
+		return nil, errors.New("zalo: labels required")
+	}
+	items := make([]map[string]int, len(labels))
+	for i, label := range labels {
+		if label.ID <= 0 {
+			return nil, errors.New("zalo: invalid label ID")
+		}
+		items[i] = map[string]int{"id": label.ID, "offset": label.Offset}
+	}
+	return s.manage(ctx, "reorder", 12166, map[string]any{"lsLabelInfo": items})
+}
+
 func (s *AliasService) List(ctx context.Context, page int, count int) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: alias service is unavailable")
@@ -103,10 +173,21 @@ func (s *AliasService) List(ctx context.Context, page int, count int) (json.RawM
 }
 
 func (s *AliasService) ListV2(ctx context.Context) (json.RawMessage, error) {
+	return s.ListV2Page(ctx, 1, 100)
+}
+
+// ListV2Page fetches a specific page of aliases from /api/alias/list/v2 (cmd 12205).
+func (s *AliasService) ListV2Page(ctx context.Context, page int, count int) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: alias service is unavailable")
 	}
-	payload := map[string]any{"page": 1, "count": 100, "src": -1, "imei": identityIMEI(s.client)}
+	if page <= 0 {
+		page = 1
+	}
+	if count <= 0 {
+		count = 100
+	}
+	payload := map[string]any{"page": page, "count": count, "src": -1, "imei": identityIMEI(s.client)}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainAlias, "/api/alias/list/v2", 12205, payload, nil)
 	if err != nil {
 		return nil, err

@@ -11,6 +11,8 @@ import (
 	fhttp "github.com/bogdanfinn/fhttp"
 )
 
+const defaultAppCookieTTL = 365 * 24 * time.Hour
+
 var zaloCookieTargets = []struct {
 	rawURL string
 	domain string
@@ -33,9 +35,11 @@ type StoredCookie struct {
 }
 
 type SessionJar struct {
-	mu      sync.RWMutex
-	jar     *cookiejar.Jar
-	tracked map[string]StoredCookie
+	mu                 sync.RWMutex
+	jar                *cookiejar.Jar
+	tracked            map[string]StoredCookie
+	latestZPWSek       string
+	latestZPWSekExpiry time.Time
 }
 
 func NewSessionJar() (*SessionJar, error) {
@@ -54,6 +58,9 @@ func (s *SessionJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	defer s.mu.Unlock()
 	s.jar.SetCookies(u, cookies)
 	for _, c := range cookies {
+		if c == nil {
+			continue
+		}
 		dom := c.Domain
 		if dom == "" {
 			dom = u.Hostname()
@@ -66,6 +73,18 @@ func (s *SessionJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		if c.MaxAge < 0 || (!c.Expires.IsZero() && c.Expires.Before(time.Now())) {
 			delete(s.tracked, key)
 			continue
+		}
+		if c.Name == "zpw_sek" && c.Value != "" {
+			if c.Value != s.latestZPWSek {
+				s.latestZPWSek = c.Value
+				if !c.Expires.IsZero() {
+					s.latestZPWSekExpiry = c.Expires
+				} else {
+					s.latestZPWSekExpiry = time.Time{}
+				}
+			} else if !c.Expires.IsZero() && c.Expires.After(s.latestZPWSekExpiry) {
+				s.latestZPWSekExpiry = c.Expires
+			}
 		}
 		s.tracked[key] = StoredCookie{
 			Name:     c.Name,
@@ -86,8 +105,14 @@ func (s *SessionJar) Cookies(u *url.URL) []*http.Cookie {
 	return s.jar.Cookies(u)
 }
 
-func (s *SessionJar) SetAppCookie(zpwSek string) error {
-	exp := time.Now().Add(7 * 24 * time.Hour)
+func (s *SessionJar) SetAppCookieWithExpiry(zpwSek string, exp time.Time) error {
+	if zpwSek == "" {
+		return nil
+	}
+	now := time.Now()
+	if exp.IsZero() || !exp.After(now) {
+		exp = now.Add(defaultAppCookieTTL)
+	}
 	for _, target := range zaloCookieTargets {
 		u, err := url.Parse(target.rawURL)
 		if err != nil {
@@ -109,15 +134,51 @@ func (s *SessionJar) SetAppCookie(zpwSek string) error {
 	return nil
 }
 
+func (s *SessionJar) SetAppCookie(zpwSek string) error {
+	exp := s.ZPWSekExpiry()
+	if exp.IsZero() || !exp.After(time.Now().Add(24*time.Hour)) {
+		exp = time.Now().Add(defaultAppCookieTTL)
+	}
+	return s.SetAppCookieWithExpiry(zpwSek, exp)
+}
+
+func (s *SessionJar) SyncAppCookies() error {
+	sek := s.ZPWSek()
+	if sek == "" {
+		return nil
+	}
+	return s.SetAppCookie(sek)
+}
+
 func (s *SessionJar) ZPWSek() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	now := time.Now()
+	if s.latestZPWSek != "" && (s.latestZPWSekExpiry.IsZero() || s.latestZPWSekExpiry.After(now)) {
+		return s.latestZPWSek
+	}
 	for _, c := range s.tracked {
-		if c.Name == "zpw_sek" && c.Value != "" {
+		if c.Name == "zpw_sek" && c.Value != "" && (c.Expires.IsZero() || c.Expires.After(now)) {
 			return c.Value
 		}
 	}
 	return ""
+}
+
+func (s *SessionJar) ZPWSekExpiry() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now()
+	var best time.Time
+	if !s.latestZPWSekExpiry.IsZero() && s.latestZPWSekExpiry.After(now) {
+		best = s.latestZPWSekExpiry
+	}
+	for _, c := range s.tracked {
+		if c.Name == "zpw_sek" && c.Value != "" && !c.Expires.IsZero() && c.Expires.After(now) && c.Expires.After(best) {
+			best = c.Expires
+		}
+	}
+	return best
 }
 
 func (s *SessionJar) Export() []StoredCookie {
@@ -157,6 +218,9 @@ func (s *SessionJar) Import(items []StoredCookie) error {
 			},
 		})
 	}
+	if s.ZPWSek() != "" {
+		_ = s.SyncAppCookies()
+	}
 	return nil
 }
 
@@ -189,6 +253,8 @@ func (s *SessionJar) Clear() {
 	s.mu.Lock()
 	s.jar = j
 	s.tracked = make(map[string]StoredCookie)
+	s.latestZPWSek = ""
+	s.latestZPWSekExpiry = time.Time{}
 	s.mu.Unlock()
 }
 

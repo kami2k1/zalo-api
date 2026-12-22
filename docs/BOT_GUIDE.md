@@ -6,7 +6,7 @@ Tài liệu này hướng dẫn từng bước xây dựng bot CLI hoặc dịch
 
 ## 1. Khởi tạo Client & Đăng nhập
 
-`zalo.NewClient` tự động đọc file `session.json` (nếu có) để khôi phục cookie `zpw_sek`, khóa giải mã `zpw_enk`, `IMEI` và bản đồ domain dịch vụ.
+Khi đặt `SessionFile: "session.json"`, `zalo.NewClient` đọc tệp này nếu có để khôi phục cookie `zpw_sek`, khóa giải mã `zpw_enk`, `IMEI` và bản đồ domain dịch vụ. Nếu để trống `SessionFile`, client không tự đọc hoặc ghi tệp phiên.
 
 ```go
 client, err := zalo.NewClient(zalo.Config{
@@ -14,7 +14,7 @@ client, err := zalo.NewClient(zalo.Config{
 	DeviceName:      "ZaloBot-CLI",
 	Language:        "vi",
 	AutoAckQueue:    true,
-	SkipOldMessages: false,
+	SkipOldMessages: true,
 	HandlerWorkers:  16,
 })
 if err != nil {
@@ -36,6 +36,8 @@ if err := client.Auth.LoginQR(ctx, zalo.LoginQROptions{
 	log.Fatal(err)
 }
 ```
+
+Nếu làm mới phiên thất bại, `LoginQR` trả lỗi. Kiểm tra lỗi mạng và thử lại trước khi yêu cầu QR mới bằng `Force: true`. Sau khi đăng xuất thành công, client dừng kết nối và lưu lại thông tin thiết bị mà không lưu cookie, khóa phiên hay UID.
 
 > **Lưu ý bảo mật**: File `session.json` chứa `zpw_sek` và `zpw_enk` tương đương quyền truy cập tài khoản. Không đẩy `session.json` lên Git công khai.
 
@@ -67,7 +69,7 @@ client.Handle.On(func(ctx context.Context, m event.GroupMessage) {
 
 // 3. Cảm xúc (Reaction)
 client.Handle.On(func(ctx context.Context, r event.Reaction) {
-	log.Printf("[React] %s thả %s vào msg=%s", r.UIDFrom, r.Icon, r.MsgID)
+	log.Printf("[React] %s thả %s vào msg=%s", r.SenderID, r.Icon, r.MsgID)
 })
 
 // 4. Thu hồi tin nhắn (Undo)
@@ -102,6 +104,14 @@ client.Handle.On(func(ctx context.Context, err error) {
 })
 ```
 
+Sau khi đăng ký các hàm xử lý, gọi `Listen` để nhận sự kiện. Hàm này chạy đến khi context bị hủy, client đóng hoặc kết nối gặp lỗi không thể tự khôi phục. Ví dụ trên dùng `SkipOldMessages: true` giống bot mẫu để tránh trả lời lệnh cũ khi kết nối.
+
+```go
+if err := client.Listen(ctx); err != nil && !errors.Is(err, context.Canceled) {
+	log.Print(err)
+}
+```
+
 ---
 
 ## 3. Gửi tin nhắn cá nhân (`client.Message`)
@@ -134,7 +144,7 @@ client.Handle.OnMessage(func(ctx context.Context, m event.Message) {
 ### 3.3. Gửi thẻ liên kết (Link Card), Sticker, Danh thiếp, Thả cảm xúc, Thu hồi
 
 ```go
-// Phân tích мета-data link và gửi thẻ link
+// Phân tích metadata link và gửi thẻ link
 card, err := client.Message.ParseLink(ctx, "https://golang.org")
 if err == nil {
 	_, _ = client.Message.SendLink(ctx, zalo.SendLinkReq{
@@ -215,7 +225,7 @@ _ = client.Group.RemoveAdmins(ctx, model.ID("g1234567890"), []model.ID{"11111111
 // Duyệt yêu cầu tham gia nhóm
 _ = client.Group.ReviewPendingMembers(ctx, model.ID("g1234567890"), []model.ID{"1111111111111111111"}, true)
 
-// Lấy hoặc làm mới link mời nhóm
+// Lấy thông tin link mời nhóm
 link, err := client.Group.GetLinkDetail(ctx, model.ID("g1234567890"))
 ```
 
@@ -236,7 +246,7 @@ if err == nil {
 		TargetID:  targetUID,
 		IsGroup:   false,
 		PhotoID:   uploaded.PhotoID,
-		ClientID:  uploaded.ClientID,
+		ClientID:  uploaded.ClientID.String(),
 		NormalURL: uploaded.NormalURL,
 		HDURL:     uploaded.HDURL,
 		ThumbURL:  uploaded.ThumbURL,
@@ -248,6 +258,8 @@ if err == nil {
 ```
 
 ---
+
+Nếu nhận `zalo.ErrUploadPending`, máy chủ chưa cung cấp URL. Giữ kết quả chứa `fileId` và kiểm tra kết nối WebSocket. Khi có listener, client chờ sự kiện hoàn tất tối đa 10 giây, trừ khi context hết hạn trước. Không tải lại cùng phần tệp chỉ vì URL chưa sẵn sàng.
 
 ## 6. Tạo Bình chọn (`client.Poll`) & Bảng tin nhóm (`client.Board`)
 

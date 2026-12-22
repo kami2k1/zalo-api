@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,14 +32,17 @@ type GroupTextReq struct {
 }
 
 type GroupQuoteReq struct {
-	GroupID     model.ID
-	Text        string
-	Quote       model.QuoteRef
-	Mentions    []model.Mention
-	MentionInfo string
-	TTL         int64
-	ClientID    string
-	Visibility  any
+	GroupID      model.ID
+	Text         string
+	Quote        model.QuoteRef
+	Mentions     []model.Mention
+	MentionInfo  string
+	Styles       []model.StyleSpan
+	TextProperty string
+	Urgency      model.Urgency
+	TTL          int64
+	ClientID     string
+	Visibility   any
 }
 
 type GroupMentionReq struct {
@@ -135,6 +141,9 @@ type GroupDeleteMsgReq struct {
 	MsgID    model.ID
 	CliMsgID string
 	OnlyMe   int
+	OwnerID  model.ID
+	ClientID string
+	Msgs     []DeleteMsgItem
 }
 
 type GroupReactReq struct {
@@ -181,6 +190,37 @@ type GroupInviteReq struct {
 	GroupID     model.ID
 	UIDs        []model.ID
 	MemberTypes []int
+}
+
+// GroupBatchMemberResult holds per-UID partial failure details returned by
+// Zalo PC group batch member operations even when outer error_code == 0.
+type GroupBatchMemberResult struct {
+	ErrorMembers []model.ID            `json:"errorMembers,omitempty"`
+	ErrorData    map[string][]model.ID `json:"error_data,omitempty"`
+	MemberErrors map[model.ID]int      `json:"member_errors,omitempty"`
+	Raw          json.RawMessage       `json:"raw,omitempty"`
+}
+
+// HasErrors reports whether any member failed in the batch operation.
+func (r *GroupBatchMemberResult) HasErrors() bool {
+	return r != nil && (len(r.ErrorMembers) > 0 || len(r.ErrorData) > 0 || len(r.MemberErrors) > 0)
+}
+
+// BatchMemberError is returned by error-only group member batch methods when
+// the server returns error_code == 0 with per-UID errorMembers or error_data.
+type BatchMemberError struct {
+	ServiceCode  int
+	ErrorMembers []model.ID
+	ErrorData    map[string][]model.ID
+	MemberErrors map[model.ID]int
+	Raw          json.RawMessage
+}
+
+func (e *BatchMemberError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("zalo group batch member partial error (service=%d, failed=%d)", e.ServiceCode, len(e.ErrorMembers))
 }
 
 type GroupInviteBoxListReq struct {
@@ -295,6 +335,18 @@ func (s *GroupService) Quote(ctx context.Context, req GroupQuoteReq) (*model.Sen
 		payload["mentionInfo"] = string(encoded)
 	} else if req.MentionInfo != "" {
 		payload["mentionInfo"] = req.MentionInfo
+	}
+	if req.Urgency != model.UrgencyNormal {
+		payload["metaData"] = map[string]any{"urgency": int(req.Urgency)}
+	}
+	if len(req.Styles) > 0 {
+		encoded, err := json.Marshal(map[string]any{"styles": req.Styles, "ver": 0})
+		if err != nil {
+			return nil, err
+		}
+		payload["textProperties"] = string(encoded)
+	} else if req.TextProperty != "" {
+		payload["textProperties"] = req.TextProperty
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/quote", 11197, payload, nil)
 	if err != nil {
@@ -446,16 +498,13 @@ func (s *GroupService) SendGIF(ctx context.Context, req GroupGIFReq) (*model.Sen
 	if req.HDURL == "" {
 		return nil, errors.New("zalo: GIF URL is required")
 	}
-	tp := req.Type
-	if tp == 0 {
-		tp = 1
-	}
-	cidVal, cidStr := resolveClientID(req.ClientID)
+	// The URL variant uses type 0 and a decimal string clientId.
+	// Type 1 belongs to the separate multipart upload flow.
+	_, cidStr := resolveClientID(req.ClientID)
 	payload := map[string]any{
-		"grid": req.GroupID.StripGroupPrefix(), "clientId": cidVal,
-		"thumb": req.ThumbURL, "href": req.HDURL, "hd": req.HDURL, "small": req.SmallURL,
-		"width": req.Width, "height": req.Height, "visibility": req.Visibility,
-		"msg": "", "src": req.ZSource, "zsource": req.ZSource, "type": tp, "ttl": req.TTL,
+		"grid": req.GroupID.StripGroupPrefix(), "visibility": req.Visibility,
+		"clientId": cidStr, "thumb": req.ThumbURL, "href": req.HDURL, "width": req.Width, "height": req.Height,
+		"msg": "", "src": req.ZSource, "type": 0, "ttl": req.TTL,
 	}
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainFile, "/api/group/gif", payload, nil)
 	if err != nil {
@@ -641,10 +690,25 @@ func (s *GroupService) DeleteMsg(ctx context.Context, req GroupDeleteMsgReq) (js
 	if err := requireGroupID(req.GroupID); err != nil {
 		return nil, err
 	}
-	imei, _, _, _ := s.client.http.Identity()
+	grid := req.GroupID.StripGroupPrefix()
+	selfID := s.client.SelfID()
+	onlyMe := 0
+	if req.OnlyMe == 1 {
+		onlyMe = 1
+	}
+	outerCliMsgID := req.ClientID
+	if outerCliMsgID == "" {
+		outerCliMsgID = req.CliMsgID
+	}
+	if outerCliMsgID == "" {
+		outerCliMsgID = strconv.FormatInt(nextClientID(), 10)
+	}
+	msgs := buildGroupDeleteItems(req, model.ID(grid), selfID)
 	payload := map[string]any{
-		"grid": req.GroupID.StripGroupPrefix(), "cliMsgId": req.CliMsgID,
-		"msgs": req.MsgID, "msgId": req.MsgID, "onlyMe": req.OnlyMe, "imei": imei,
+		"grid":     grid,
+		"cliMsgId": outerCliMsgID,
+		"msgs":     msgs,
+		"onlyMe":   onlyMe,
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/deletemsg", 11834, payload, nil)
 	if err != nil {
@@ -654,6 +718,37 @@ func (s *GroupService) DeleteMsg(ctx context.Context, req GroupDeleteMsgReq) (js
 		return nil, err
 	}
 	return env.Data, nil
+}
+
+func buildGroupDeleteItems(req GroupDeleteMsgReq, grid model.ID, selfID model.ID) []DeleteMsgItem {
+	normalize := func(item DeleteMsgItem) DeleteMsgItem {
+		if item.OwnerID.IsEmpty() || item.OwnerID == "0" {
+			item.OwnerID = selfID
+		}
+		if item.DestID.IsEmpty() {
+			item.DestID = grid
+		} else {
+			item.DestID = model.ID(item.DestID.StripGroupPrefix())
+		}
+		return item
+	}
+	if len(req.Msgs) > 0 {
+		out := make([]DeleteMsgItem, len(req.Msgs))
+		for i, item := range req.Msgs {
+			out[i] = normalize(item)
+		}
+		return out
+	}
+	ownerID := req.OwnerID
+	if ownerID.IsEmpty() || ownerID == "0" {
+		ownerID = selfID
+	}
+	return []DeleteMsgItem{normalize(DeleteMsgItem{
+		CliMsgID:    req.CliMsgID,
+		GlobalMsgID: req.MsgID,
+		OwnerID:     ownerID,
+		DestID:      grid,
+	})}
 }
 
 func (s *GroupService) DeleteConversation(ctx context.Context, groupID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error) {
@@ -700,8 +795,12 @@ func (s *GroupService) MarkDeliveredV2(ctx context.Context, req ReceiptReq) (jso
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
+	msgInfos, err := normalizeReceiptMsgInfos(req.MsgInfos)
+	if err != nil {
+		return nil, err
+	}
 	imei, _, _, _ := s.client.http.Identity()
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/deliveredv2", 12119, map[string]any{"msgInfos": req.MsgInfos, "imei": imei}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/deliveredv2", 12119, map[string]any{"msgInfos": msgInfos, "imei": imei}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -729,8 +828,12 @@ func (s *GroupService) MarkSeenV2(ctx context.Context, req ReceiptReq) (json.Raw
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
+	msgInfos, err := normalizeReceiptMsgInfos(req.MsgInfos)
+	if err != nil {
+		return nil, err
+	}
 	imei, _, _, _ := s.client.http.Identity()
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/seenv2", 12124, map[string]any{"msgInfos": req.MsgInfos, "imei": imei}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/seenv2", 12124, map[string]any{"msgInfos": msgInfos, "imei": imei}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -864,7 +967,10 @@ func (s *GroupService) GetHistory(ctx context.Context, groupID model.ID, lastMsg
 	if num <= 0 {
 		num = 50
 	}
-	payload := map[string]any{"grid": groupID.StripGroupPrefix(), "lastMsgId": lastMsgID, "count": num}
+	payload := map[string]any{"grid": groupID.StripGroupPrefix(), "count": num}
+	if lastMsgID != "" {
+		payload["lastMsgId"] = lastMsgID
+	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/history", 11240, payload, nil)
 	if err != nil {
 		return nil, err
@@ -882,8 +988,8 @@ func (s *GroupService) ListV3(ctx context.Context, version int) (json.RawMessage
 	payload := map[string]any{
 		"page":               version,
 		"count":              100,
-		"avatar_size":        120,
-		"member_avatar_size": 120,
+		"avatar_size":        profileAvatarSize,
+		"member_avatar_size": profileAvatarSize,
 		"imei":               identityIMEI(s.client),
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/getlg/v3", 11161, payload, nil)
@@ -900,7 +1006,7 @@ func (s *GroupService) ListV4(ctx context.Context) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/getlg/v4", 12027, map[string]any{}, nil)
+	env, err := s.client.http.SessionGetNoParams(ctx, endpoints.DomainGroup, "/api/group/getlg/v4", 12027, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -914,7 +1020,7 @@ func (s *GroupService) ListE2EE(ctx context.Context) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/getlg/e2ee", 12146, map[string]any{}, nil)
+	env, err := s.client.http.SessionGetNoParams(ctx, endpoints.DomainGroup, "/api/group/getlg/e2ee", 12146, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -925,16 +1031,27 @@ func (s *GroupService) ListE2EE(ctx context.Context) (json.RawMessage, error) {
 }
 
 func (s *GroupService) GetInfo(ctx context.Context, groupID model.ID) (*model.GroupInfo, error) {
+	return s.GetInfoPage(ctx, groupID, 1, 100)
+}
+
+// GetInfoPage fetches group metadata and a specific member page from /api/group/getgi/v2.
+func (s *GroupService) GetInfoPage(ctx context.Context, groupID model.ID, mpage int, mcount int) (*model.GroupInfo, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
 	if err := requireGroupID(groupID); err != nil {
 		return nil, err
 	}
+	if mpage <= 0 {
+		mpage = 1
+	}
+	if mcount <= 0 {
+		mcount = 100
+	}
 	imei, _, _, _ := s.client.http.Identity()
 	payload := map[string]any{
-		"grid": groupID.StripGroupPrefix(), "avatar_size": 160, "member_avatar_size": 160,
-		"mpage": 1, "mcount": 100, "imei": imei,
+		"grid": groupID.StripGroupPrefix(), "avatar_size": profileAvatarSize, "member_avatar_size": profileAvatarSize,
+		"mpage": mpage, "mcount": mcount, "imei": imei,
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/getgi/v2", 11162, payload, nil)
 	if err != nil {
@@ -962,14 +1079,18 @@ func (s *GroupService) GetMultiInfo(ctx context.Context, gridVerMap map[string]s
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	rawMap, err := encodeStringOrMap(gridVerMap)
-	if err != nil {
-		return nil, err
+	// Only getmg-v2 uses the serialized version map. The original
+	// getmg endpoint accepts a JSON array of raw group IDs.
+	grids := make([]string, 0, len(gridVerMap))
+	for id := range gridVerMap {
+		grids = append(grids, model.ID(id).StripGroupPrefix())
 	}
+	slices.Sort(grids)
+	grids = slices.Compact(grids)
 	payload := map[string]any{
-		"grids":              rawMap,
-		"avatar_size":        120,
-		"member_avatar_size": 120,
+		"grids":              grids,
+		"avatar_size":        profileAvatarSize,
+		"member_avatar_size": profileAvatarSize,
 		"mpage":              1,
 		"mcount":             50,
 		"imei":               identityIMEI(s.client),
@@ -1020,14 +1141,11 @@ func (s *GroupService) Create(ctx context.Context, req CreateGroupReq) (*model.G
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	if strings.TrimSpace(req.Name) == "" {
-		return nil, errors.New("zalo: group name is required")
-	}
 	if len(req.MemberIDs) == 0 {
 		return nil, errors.New("zalo: at least one member is required")
 	}
 	nameChanged := 0
-	if req.NameChanged {
+	if req.NameChanged && strings.TrimSpace(req.Name) != "" {
 		nameChanged = 1
 	}
 	language := s.client.Session().Language
@@ -1145,14 +1263,22 @@ func (s *GroupService) UpdateAvatar(ctx context.Context, req GroupAvatarUploadRe
 }
 
 func (s *GroupService) Invite(ctx context.Context, req GroupInviteReq) error {
-	if s == nil || s.client == nil {
-		return errors.New("zalo: group service is unavailable")
-	}
-	if err := requireGroupID(req.GroupID); err != nil {
+	res, err := s.InviteWithResult(ctx, req)
+	if err != nil {
 		return err
 	}
+	return batchMemberErrorFromResult(12444, res)
+}
+
+func (s *GroupService) InviteWithResult(ctx context.Context, req GroupInviteReq) (*GroupBatchMemberResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: group service is unavailable")
+	}
+	if err := requireGroupID(req.GroupID); err != nil {
+		return nil, err
+	}
 	if len(req.UIDs) == 0 {
-		return errors.New("zalo: no members to invite")
+		return nil, errors.New("zalo: no members to invite")
 	}
 	language := s.client.Session().Language
 	if language == "" {
@@ -1164,19 +1290,31 @@ func (s *GroupService) Invite(ctx context.Context, req GroupInviteReq) error {
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/invite/v2", 12444, payload, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkEnvelope(env, 12444)
+	if err := checkEnvelope(env, 12444); err != nil {
+		return nil, err
+	}
+	return decodeGroupBatchMemberResult(env.Data, false), nil
 }
 
 func (s *GroupService) MultiInvite(ctx context.Context, groupIDs []model.ID, uid model.ID, memberType int, src int) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	payload := map[string]any{
-		"grids": model.StripGroupIDs(groupIDs), "member": uid,
-		"memberType": memberType, "src": src,
+	if len(groupIDs) == 0 || uid.IsEmpty() || uid == "0" {
+		return nil, errors.New("zalo: missing groups or member")
 	}
+	for _, groupID := range groupIDs {
+		if err := requireGroupID(groupID); err != nil {
+			return nil, err
+		}
+	}
+	_, _, language, _ := s.client.http.Identity()
+	if language == "" {
+		language = "vi"
+	}
+	payload := map[string]any{"grids": model.StripGroupIDs(groupIDs), "member": uid, "memberType": memberType, "srcInteraction": src, "clientLang": language}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/invite/multi", 12605, payload, nil)
 	if err != nil {
 		return nil, err
@@ -1188,31 +1326,47 @@ func (s *GroupService) MultiInvite(ctx context.Context, groupIDs []model.ID, uid
 }
 
 func (s *GroupService) Kick(ctx context.Context, groupID model.ID, uids []model.ID) error {
-	if s == nil || s.client == nil {
-		return errors.New("zalo: group service is unavailable")
-	}
-	if err := requireGroupID(groupID); err != nil {
+	res, err := s.KickWithResult(ctx, groupID, uids)
+	if err != nil {
 		return err
 	}
+	return batchMemberErrorFromResult(11187, res)
+}
+
+func (s *GroupService) KickWithResult(ctx context.Context, groupID model.ID, uids []model.ID) (*GroupBatchMemberResult, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("zalo: group service is unavailable")
+	}
+	if err := requireGroupID(groupID); err != nil {
+		return nil, err
+	}
 	if len(uids) == 0 {
-		return errors.New("zalo: no members to remove")
+		return nil, errors.New("zalo: no members to remove")
 	}
 	payload := map[string]any{"grid": groupID.StripGroupPrefix(), "members": model.StringsFromIDs(uids), "imei": identityIMEI(s.client)}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/kickout", 11187, payload, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkEnvelope(env, 11187)
+	if err := checkEnvelope(env, 11187); err != nil {
+		return nil, err
+	}
+	return decodeGroupBatchMemberResult(env.Data, false), nil
 }
 
 func (s *GroupService) MultiKick(ctx context.Context, groupIDs []model.ID, uids []model.ID) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	payload := map[string]any{
-		"grids": model.StripGroupIDs(groupIDs), "member": model.StringsFromIDs(uids),
-		"members": model.StringsFromIDs(uids), "srcInteraction": 0,
+	if len(groupIDs) == 0 || len(uids) != 1 || uids[0].IsEmpty() || uids[0] == "0" {
+		return nil, errors.New("zalo: multi-group removal requires groups and exactly one member")
 	}
+	for _, groupID := range groupIDs {
+		if err := requireGroupID(groupID); err != nil {
+			return nil, err
+		}
+	}
+	payload := map[string]any{"grids": model.StripGroupIDs(groupIDs), "member": uids[0], "srcInteraction": 0}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/kickout/multi", 12606, payload, nil)
 	if err != nil {
 		return nil, err
@@ -1287,11 +1441,19 @@ func (s *GroupService) ChangeOwner(ctx context.Context, groupID model.ID, newOwn
 }
 
 func (s *GroupService) AddAdmins(ctx context.Context, groupID model.ID, uids []model.ID) error {
+	res, err := s.AddAdminsWithResult(ctx, groupID, uids)
+	if err != nil {
+		return err
+	}
+	return batchMemberErrorFromResult(11814, res)
+}
+
+func (s *GroupService) AddAdminsWithResult(ctx context.Context, groupID model.ID, uids []model.ID) (*GroupBatchMemberResult, error) {
 	if s == nil || s.client == nil {
-		return errors.New("zalo: group service is unavailable")
+		return nil, errors.New("zalo: group service is unavailable")
 	}
 	if err := requireGroupID(groupID); err != nil {
-		return err
+		return nil, err
 	}
 	payload := map[string]any{
 		"grid": groupID.StripGroupPrefix(), "members": model.StringsFromIDs(uids),
@@ -1299,17 +1461,28 @@ func (s *GroupService) AddAdmins(ctx context.Context, groupID model.ID, uids []m
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/admins/add", 11814, payload, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkEnvelope(env, 11814)
+	if err := checkEnvelope(env, 11814); err != nil {
+		return nil, err
+	}
+	return decodeGroupBatchMemberResult(env.Data, false), nil
 }
 
 func (s *GroupService) RemoveAdmins(ctx context.Context, groupID model.ID, uids []model.ID) error {
+	res, err := s.RemoveAdminsWithResult(ctx, groupID, uids)
+	if err != nil {
+		return err
+	}
+	return batchMemberErrorFromResult(11815, res)
+}
+
+func (s *GroupService) RemoveAdminsWithResult(ctx context.Context, groupID model.ID, uids []model.ID) (*GroupBatchMemberResult, error) {
 	if s == nil || s.client == nil {
-		return errors.New("zalo: group service is unavailable")
+		return nil, errors.New("zalo: group service is unavailable")
 	}
 	if err := requireGroupID(groupID); err != nil {
-		return err
+		return nil, err
 	}
 	payload := map[string]any{
 		"grid": groupID.StripGroupPrefix(), "members": model.StringsFromIDs(uids),
@@ -1317,9 +1490,12 @@ func (s *GroupService) RemoveAdmins(ctx context.Context, groupID model.ID, uids 
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/admins/remove", 11815, payload, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkEnvelope(env, 11815)
+	if err := checkEnvelope(env, 11815); err != nil {
+		return nil, err
+	}
+	return decodeGroupBatchMemberResult(env.Data, false), nil
 }
 
 func (s *GroupService) ListBlockedMembers(ctx context.Context, groupID model.ID, page int, count int) (json.RawMessage, error) {
@@ -1350,37 +1526,59 @@ func (s *GroupService) ListBlockedMembers(ctx context.Context, groupID model.ID,
 }
 
 func (s *GroupService) AddBlockedMembers(ctx context.Context, groupID model.ID, uids []model.ID) error {
+	res, err := s.AddBlockedMembersWithResult(ctx, groupID, uids)
+	if err != nil {
+		return err
+	}
+	return batchMemberErrorFromResult(11812, res)
+}
+
+func (s *GroupService) AddBlockedMembersWithResult(ctx context.Context, groupID model.ID, uids []model.ID) (*GroupBatchMemberResult, error) {
 	if s == nil || s.client == nil {
-		return errors.New("zalo: group service is unavailable")
+		return nil, errors.New("zalo: group service is unavailable")
 	}
 	if err := requireGroupID(groupID); err != nil {
-		return err
+		return nil, err
 	}
 	payload := map[string]any{
 		"grid": groupID.StripGroupPrefix(), "members": model.StringsFromIDs(uids),
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/blockedmems/add", 11812, payload, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkEnvelope(env, 11812)
+	if err := checkEnvelope(env, 11812); err != nil {
+		return nil, err
+	}
+	return decodeGroupBatchMemberResult(env.Data, false), nil
 }
 
 func (s *GroupService) RemoveBlockedMembers(ctx context.Context, groupID model.ID, uids []model.ID) error {
+	res, err := s.RemoveBlockedMembersWithResult(ctx, groupID, uids)
+	if err != nil {
+		return err
+	}
+	return batchMemberErrorFromResult(11813, res)
+}
+
+func (s *GroupService) RemoveBlockedMembersWithResult(ctx context.Context, groupID model.ID, uids []model.ID) (*GroupBatchMemberResult, error) {
 	if s == nil || s.client == nil {
-		return errors.New("zalo: group service is unavailable")
+		return nil, errors.New("zalo: group service is unavailable")
 	}
 	if err := requireGroupID(groupID); err != nil {
-		return err
+		return nil, err
 	}
 	payload := map[string]any{
 		"grid": groupID.StripGroupPrefix(), "members": model.StringsFromIDs(uids),
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/blockedmems/remove", 11813, payload, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkEnvelope(env, 11813)
+	if err := checkEnvelope(env, 11813); err != nil {
+		return nil, err
+	}
+	return decodeGroupBatchMemberResult(env.Data, false), nil
 }
 
 func (s *GroupService) ListPendingMembers(ctx context.Context, groupID model.ID) (json.RawMessage, error) {
@@ -1404,11 +1602,19 @@ func (s *GroupService) ListPendingMembers(ctx context.Context, groupID model.ID)
 }
 
 func (s *GroupService) ReviewPendingMembers(ctx context.Context, groupID model.ID, uids []model.ID, approve bool) error {
+	res, err := s.ReviewPendingMembersWithResult(ctx, groupID, uids, approve)
+	if err != nil {
+		return err
+	}
+	return batchMemberErrorFromResult(10065, res)
+}
+
+func (s *GroupService) ReviewPendingMembersWithResult(ctx context.Context, groupID model.ID, uids []model.ID, approve bool) (*GroupBatchMemberResult, error) {
 	if s == nil || s.client == nil {
-		return errors.New("zalo: group service is unavailable")
+		return nil, errors.New("zalo: group service is unavailable")
 	}
 	if err := requireGroupID(groupID); err != nil {
-		return err
+		return nil, err
 	}
 	isApprove := 0
 	if approve {
@@ -1420,9 +1626,130 @@ func (s *GroupService) ReviewPendingMembers(ctx context.Context, groupID model.I
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/pending-mems/review", 10065, payload, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkEnvelope(env, 10065)
+	if err := checkEnvelope(env, 10065); err != nil {
+		return nil, err
+	}
+	return decodeGroupBatchMemberResult(env.Data, true), nil
+}
+
+func batchMemberErrorFromResult(serviceCode int, res *GroupBatchMemberResult) error {
+	if !res.HasErrors() {
+		return nil
+	}
+	return &BatchMemberError{
+		ServiceCode:  serviceCode,
+		ErrorMembers: res.ErrorMembers,
+		ErrorData:    res.ErrorData,
+		MemberErrors: res.MemberErrors,
+		Raw:          res.Raw,
+	}
+}
+
+func decodeGroupBatchMemberResult(raw json.RawMessage, perUIDMap bool) *GroupBatchMemberResult {
+	res := &GroupBatchMemberResult{}
+	if len(raw) == 0 {
+		return res
+	}
+	data, err := responseData(raw)
+	if err != nil {
+		res.Raw = append(json.RawMessage(nil), raw...)
+		return res
+	}
+	res.Raw = append(json.RawMessage(nil), data...)
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(data, &obj) != nil || len(obj) == 0 {
+		return res
+	}
+	seen := make(map[model.ID]struct{})
+	addMember := func(uid model.ID) {
+		if uid.IsEmpty() {
+			return
+		}
+		if _, dup := seen[uid]; dup {
+			return
+		}
+		seen[uid] = struct{}{}
+		res.ErrorMembers = append(res.ErrorMembers, uid)
+	}
+	if rawMembers, ok := obj["errorMembers"]; ok && len(rawMembers) > 0 {
+		var ids []model.ID
+		if json.Unmarshal(rawMembers, &ids) == nil {
+			for _, uid := range ids {
+				addMember(uid)
+			}
+		}
+	}
+	if rawErrData, ok := obj["error_data"]; ok && len(rawErrData) > 0 {
+		var errMap map[string][]model.ID
+		if json.Unmarshal(rawErrData, &errMap) == nil {
+			for codeKey, ids := range errMap {
+				if codeKey == "0" || len(ids) == 0 {
+					continue
+				}
+				if res.ErrorData == nil {
+					res.ErrorData = make(map[string][]model.ID)
+				}
+				res.ErrorData[codeKey] = append([]model.ID(nil), ids...)
+				codeNum, codeErr := strconv.Atoi(codeKey)
+				for _, uid := range ids {
+					addMember(uid)
+					if codeErr == nil && codeNum != 0 {
+						if res.MemberErrors == nil {
+							res.MemberErrors = make(map[model.ID]int)
+						}
+						res.MemberErrors[uid] = codeNum
+					}
+				}
+			}
+		}
+	}
+	if perUIDMap {
+		for key, val := range obj {
+			if key == "errorMembers" || key == "error_data" || key == "version" || key == "ok" {
+				continue
+			}
+			var code int
+			if json.Unmarshal(val, &code) == nil {
+				if code == 0 {
+					continue
+				}
+			} else {
+				var nested struct {
+					ErrorCode int `json:"error_code"`
+					Err       int `json:"err"`
+					Code      int `json:"code"`
+				}
+				if json.Unmarshal(val, &nested) == nil {
+					code = nested.ErrorCode
+					if code == 0 {
+						code = nested.Err
+					}
+					if code == 0 {
+						code = nested.Code
+					}
+				}
+			}
+			if code == 0 {
+				continue
+			}
+			uid := model.ID(key)
+			addMember(uid)
+			if res.MemberErrors == nil {
+				res.MemberErrors = make(map[model.ID]int)
+			}
+			res.MemberErrors[uid] = code
+			codeKey := strconv.Itoa(code)
+			if res.ErrorData == nil {
+				res.ErrorData = make(map[string][]model.ID)
+			}
+			if !slices.Contains(res.ErrorData[codeKey], uid) {
+				res.ErrorData[codeKey] = append(res.ErrorData[codeKey], uid)
+			}
+		}
+	}
+	return res
 }
 
 func (s *GroupService) Analyse(ctx context.Context, groupIDs []model.ID) (json.RawMessage, error) {
@@ -1495,15 +1822,75 @@ func (s *GroupService) DisableLink(ctx context.Context, groupID model.ID) error 
 	return checkEnvelope(env, 11823)
 }
 
-func (s *GroupService) GetInfoByLink(ctx context.Context, link string, mpage int) (*model.GroupInfo, error) {
+const maxGroupLinkPages = 20
+
+// NormalizeGroupInviteLink normalizes Zalo group invite deep links to the
+// canonical HTTPS form expected by /api/group/link/ginfo (11824) and
+// /api/group/link/join (11825):
+//   - zalo://... -> https://...
+//   - http(s)://chat.zalo.me/g/... -> https://zalo.me/g/...
+//   - http(s)://chat.zaloapp.com/g/... -> https://zaloapp.com/g/...
+//
+// Non-URL strings are returned trimmed unchanged.
+func NormalizeGroupInviteLink(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "zalo://") {
+		s = "https://" + s[len("zalo://"):]
+	} else if strings.HasPrefix(lower, "chat.zalo.me/g/") || strings.HasPrefix(lower, "chat.zaloapp.com/g/") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return s
+	}
+	hostLower := strings.ToLower(u.Hostname())
+	pathLower := strings.ToLower(u.Path)
+	if strings.HasPrefix(pathLower, "/g/") {
+		switch hostLower {
+		case "chat.zalo.me":
+			u.Scheme = "https"
+			u.Host = "zalo.me"
+			return u.String()
+		case "chat.zaloapp.com":
+			u.Scheme = "https"
+			u.Host = "zaloapp.com"
+			return u.String()
+		}
+	}
+	return s
+}
+
+func mergeGroupLinkMembers(existing []model.MiniProfile, seen map[model.ID]struct{}, add ...[]model.MiniProfile) []model.MiniProfile {
+	for _, list := range add {
+		for _, m := range list {
+			if !m.UID.IsEmpty() {
+				if _, dup := seen[m.UID]; dup {
+					continue
+				}
+				seen[m.UID] = struct{}{}
+			}
+			existing = append(existing, m)
+		}
+	}
+	return existing
+}
+
+// GetInfoByLinkPage fetches a single mpage from /api/group/link/ginfo (cmd 11824)
+// without multi-page pagination or admin merging.
+func (s *GroupService) GetInfoByLinkPage(ctx context.Context, link string, mpage int) (*model.GroupInfo, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
 	if mpage <= 0 {
 		mpage = 1
 	}
+	normalized := NormalizeGroupInviteLink(link)
 	payload := map[string]any{
-		"link": link, "avatar_size": 120, "member_avatar_size": 120, "mpage": mpage,
+		"link": normalized, "avatar_size": profileAvatarSize, "member_avatar_size": profileAvatarSize, "mpage": mpage,
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/link/ginfo", 11824, payload, nil)
 	if err != nil {
@@ -1524,6 +1911,48 @@ func (s *GroupService) GetInfoByLink(ctx context.Context, link string, mpage int
 	return &info, nil
 }
 
+// GetInfoByLinkAll mirrors Real Zalo PC dThN.getGroupInfoByLink
+// (compact-app-pc.pretty.js:574103-574131): normalizes the link, fetches
+// mpage=1..N (capped at 20 pages) while hasMoreMember is non-zero, and merges
+// page-1 admins ahead of currentMems with UID deduplication.
+func (s *GroupService) GetInfoByLinkAll(ctx context.Context, link string) (*model.GroupInfo, error) {
+	first, err := s.GetInfoByLinkPage(ctx, link, 1)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[model.ID]struct{}, len(first.Admins)+len(first.CurrentMems))
+	merged := mergeGroupLinkMembers(nil, seen, first.Admins, first.CurrentMems)
+	first.CurrentMems = merged
+
+	hasMore := first.HasMoreMember
+	for page := 2; hasMore != 0 && page <= maxGroupLinkPages; page++ {
+		next, err := s.GetInfoByLinkPage(ctx, link, page)
+		if err != nil {
+			return nil, err
+		}
+		if len(next.CurrentMems) == 0 {
+			first.HasMoreMember = 0
+			break
+		}
+		first.CurrentMems = mergeGroupLinkMembers(first.CurrentMems, seen, next.CurrentMems)
+		first.HasMoreMember = next.HasMoreMember
+		hasMore = next.HasMoreMember
+	}
+	return first, nil
+}
+
+// GetInfoByLink resolves a Zalo group invite link via /api/group/link/ginfo
+// (cmd 11824). When mpage <= 1, it mirrors Real Zalo PC by normalizing the link,
+// merging admins into currentMems (deduplicated), and paginating while
+// hasMoreMember is non-zero (bounded to 20 pages). When mpage > 1, it fetches
+// only that explicit page.
+func (s *GroupService) GetInfoByLink(ctx context.Context, link string, mpage int) (*model.GroupInfo, error) {
+	if mpage > 1 {
+		return s.GetInfoByLinkPage(ctx, link, mpage)
+	}
+	return s.GetInfoByLinkAll(ctx, link)
+}
+
 func (s *GroupService) JoinByLink(ctx context.Context, link string) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
@@ -1532,7 +1961,8 @@ func (s *GroupService) JoinByLink(ctx context.Context, link string) (json.RawMes
 	if language == "" {
 		language = "vi"
 	}
-	payload := map[string]any{"link": link, "clientLang": language}
+	normalized := NormalizeGroupInviteLink(link)
+	payload := map[string]any{"link": normalized, "clientLang": language}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/link/join", 11825, payload, nil)
 	if err != nil {
 		return nil, err
@@ -1553,7 +1983,7 @@ func (s *GroupService) ListInviteBox(ctx context.Context, req GroupInviteBoxList
 	}
 	invPerPage := req.InvPerPage
 	if invPerPage <= 0 {
-		invPerPage = 12
+		invPerPage = 10
 	}
 	mcount := req.MCount
 	if mcount <= 0 {
@@ -1566,7 +1996,7 @@ func (s *GroupService) ListInviteBox(ctx context.Context, req GroupInviteBoxList
 	payload := map[string]any{
 		"mpage": mpage, "page": req.Page, "invPerPage": invPerPage,
 		"mcount": mcount, "lastGroupId": lastGroup,
-		"avatar_size": 120, "member_avatar_size": 120,
+		"avatar_size": profileAvatarSize, "member_avatar_size": profileAvatarSize,
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/inv-box/list", 12170, payload, nil)
 	if err != nil {
@@ -1590,7 +2020,7 @@ func (s *GroupService) DeleteInviteBox(ctx context.Context, groupIDs []model.ID)
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]any{"invitations": string(invJSON)}
+	payload := map[string]any{"invitations": string(invJSON), "block": 0}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/inv-box/mdel-inv", 12171, payload, nil)
 	if err != nil {
 		return nil, err

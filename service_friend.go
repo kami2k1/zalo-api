@@ -28,23 +28,54 @@ type FriendBlockListReq struct {
 	LastID  string
 }
 
+// NormalizeVNPhone normalizes Vietnamese phone numbers to Zalo's E.164-without-plus
+// format (e.g. "0901 234 567" -> "84901234567", "+84-901-234-567" -> "84901234567").
+// Non-phone lookup keys (containing letters or other symbols) are returned trimmed unchanged.
+func NormalizeVNPhone(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var digits strings.Builder
+	digits.Grow(len(trimmed))
+	for i, r := range trimmed {
+		switch {
+		case r >= '0' && r <= '9':
+			digits.WriteRune(r)
+		case r == '+' && i == 0:
+		case r == ' ' || r == '-' || r == '.' || r == '(' || r == ')':
+		default:
+			return trimmed
+		}
+	}
+	d := digits.String()
+	if d == "" {
+		return trimmed
+	}
+	if len(d) == 10 && strings.HasPrefix(d, "0") {
+		return "84" + d[1:]
+	}
+	return d
+}
+
 func (s *FriendService) GetProfile(ctx context.Context, phone string, reqSrc int) (*model.UserProfile, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: friend service is unavailable")
 	}
-	if phone == "" {
+	normalized := NormalizeVNPhone(phone)
+	if normalized == "" {
 		return nil, errors.New("zalo: phone or search key is required")
-	}
-	if reqSrc == 0 {
-		reqSrc = 40
 	}
 	imei, _, language, _ := s.client.http.Identity()
 	if language == "" {
 		language = "vi"
 	}
 	payload := map[string]any{
-		"phone": phone, "avatar_size": 240, "language": language,
-		"imei": imei, "reqSrc": reqSrc,
+		"phone": normalized, "avatar_size": 240, "language": language,
+		"imei": imei,
+	}
+	if reqSrc != 0 {
+		payload["reqSrc"] = reqSrc
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriend, "/api/friend/profile/get", 11420, payload, nil)
 	if err != nil {
@@ -69,7 +100,12 @@ func (s *FriendService) MultiGetProfiles(ctx context.Context, phones []string) (
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: friend service is unavailable")
 	}
-	payload := map[string]any{"phones": phones, "avatar_size": 240}
+	normalized := make([]string, len(phones))
+	for i, p := range phones {
+		normalized[i] = NormalizeVNPhone(p)
+	}
+	_, _, language, _ := s.client.http.Identity()
+	payload := map[string]any{"phones": normalized, "avatar_size": 240, "language": language}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriend, "/api/friend/profile/multiget", 11440, payload, nil)
 	if err != nil {
 		return nil, err
@@ -84,7 +120,7 @@ func (s *FriendService) MultiGetContexts(ctx context.Context, uids []model.ID) (
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: friend service is unavailable")
 	}
-	payload := map[string]any{"fids": model.StringsFromIDs(uids)}
+	payload := map[string]any{"fids": model.StringsFromIDs(uids), "imei": identityIMEI(s.client)}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/context/multiget", 11442, payload, nil)
 	if err != nil {
 		return nil, err
@@ -131,7 +167,7 @@ func (s *FriendService) SendRequest(ctx context.Context, req FriendRequestReq) (
 	}
 	src := req.ReqSrc
 	if src == 0 {
-		src = 30
+		src = -1
 	}
 	imei, _, language, _ := s.client.http.Identity()
 	if language == "" {
@@ -217,16 +253,9 @@ func (s *FriendService) ListSentRequests(ctx context.Context) (json.RawMessage, 
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriend, "/api/friend/requested/list", 12203, map[string]any{"imei": identityIMEI(s.client)}, nil)
 	if err != nil {
-		if strings.Contains(err.Error(), "error_code=112") {
-			return json.RawMessage("{}"), nil
-		}
 		return nil, err
 	}
 	if err := checkEnvelope(env, 12203); err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode == 112 {
-			return json.RawMessage("{}"), nil
-		}
 		return nil, err
 	}
 	return env.Data, nil
@@ -239,7 +268,7 @@ func (s *FriendService) Remove(ctx context.Context, uid model.ID) error {
 	if uid.IsEmpty() {
 		return errors.New("zalo: friend UID is required")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/remove", 11423, map[string]any{"fid": uid}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/remove", 11423, map[string]any{"fid": uid, "imei": identityIMEI(s.client)}, nil)
 	if err != nil {
 		return err
 	}
@@ -345,7 +374,7 @@ func (s *FriendService) GetLastReadContactTab(ctx context.Context) (json.RawMess
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: friend service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriend, "/api/friend/last-read-contact-tab", 12230, map[string]any{}, nil)
+	env, err := s.client.http.SessionGetNoParams(ctx, endpoints.DomainFriend, "/api/friend/last-read-contact-tab", 12230, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +388,7 @@ func (s *FriendService) Block(ctx context.Context, uid model.ID) error {
 	if s == nil || s.client == nil {
 		return errors.New("zalo: friend service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/block", 11422, map[string]any{"fid": uid}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/block", 11422, map[string]any{"fid": uid.StripGroupPrefix(), "imei": identityIMEI(s.client)}, nil)
 	if err != nil {
 		return err
 	}
@@ -370,7 +399,7 @@ func (s *FriendService) Unblock(ctx context.Context, uid model.ID) error {
 	if s == nil || s.client == nil {
 		return errors.New("zalo: friend service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/unblock", 11433, map[string]any{"fid": uid}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/unblock", 11433, map[string]any{"fid": uid.StripGroupPrefix(), "imei": identityIMEI(s.client)}, nil)
 	if err != nil {
 		return err
 	}
@@ -410,7 +439,7 @@ func (s *FriendService) BlockFeed(ctx context.Context, uid model.ID, block bool)
 	if block {
 		val = 1
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/feed/block", 12204, map[string]any{"fid": uid, "isBlockFeed": val}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriend, "/api/friend/feed/block", 12204, map[string]any{"fid": uid, "isBlockFeed": val, "imei": identityIMEI(s.client)}, nil)
 	if err != nil {
 		return err
 	}
@@ -435,7 +464,7 @@ func (s *FriendService) GetLANStatus(ctx context.Context) (json.RawMessage, erro
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: friend service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriendLAN, "/api/lan/status", 12264, map[string]any{}, nil)
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriendLAN, "/api/lan/status", 12264, map[string]any{"imei": identityIMEI(s.client)}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +478,7 @@ func (s *FriendService) ListLANFriends(ctx context.Context) (json.RawMessage, er
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: friend service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriendLAN, "/api/lan/friends", 12260, map[string]any{}, nil)
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriendLAN, "/api/lan/friends", 12260, map[string]any{"avatar_size": profileAvatarSize}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -477,18 +506,32 @@ func (s *FriendService) LeaveLAN(ctx context.Context) error {
 	if s == nil || s.client == nil {
 		return errors.New("zalo: friend service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriendLAN, "/api/lan/leave", 12262, map[string]any{}, nil)
+	env, err := s.client.http.SessionGetNoParams(ctx, endpoints.DomainFriendLAN, "/api/lan/leave", 12262, nil)
 	if err != nil {
 		return err
 	}
 	return checkEnvelope(env, 12262)
 }
 
+// SameMACs supplies the LAN list and an empty nearby list.
 func (s *FriendService) SameMACs(ctx context.Context, macs []string) (json.RawMessage, error) {
+	return s.SameMACsNearby(ctx, macs, nil)
+}
+
+// SameMACsNearby sends the two lists as JSON strings inside the encrypted object.
+func (s *FriendService) SameMACsNearby(ctx context.Context, lan, nearby []string) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: friend service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriendLAN, "/api/lan/samemacs", 12261, map[string]any{"macs": macs}, nil)
+	encode := func(values []string) string {
+		if values == nil {
+			return "[]"
+		}
+		raw, _ := json.Marshal(values)
+		return string(raw)
+	}
+	payload := map[string]any{"avatar_size": profileAvatarSize, "lan": encode(lan), "nearby": encode(nearby)}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriendLAN, "/api/lan/samemacs", 12261, payload, nil)
 	if err != nil {
 		return nil, err
 	}

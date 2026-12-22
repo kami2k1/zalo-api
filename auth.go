@@ -1,6 +1,7 @@
 package zalo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,11 +33,26 @@ const (
 	QRStateAuthenticated  QRState = "authenticated"
 )
 
+// QRScanInfo contains the scanned account metadata returned by chk_wait_scan
+// before the mobile device confirms login.
+type QRScanInfo struct {
+	Avatar      string          `json:"avatar,omitempty"`
+	DisplayName string          `json:"display_name,omitempty"`
+	UID         model.ID        `json:"uid,omitempty"`
+	Raw         json.RawMessage `json:"raw,omitempty"`
+}
+
 type LoginQROptions struct {
 	PrintTerminal bool
 	SavePNGPath   string
 	Force         bool
 	OnState       func(QRState)
+	// OnQRImage delivers a new PNG to the local UI, including renewals.
+	// The caller can omit SavePNGPath to keep the image in memory.
+	OnQRImage func([]byte)
+	// OnScanned delivers scanned account avatar & display name from chk_wait_scan
+	// while waiting for confirmation on the mobile device.
+	OnScanned func(QRScanInfo)
 }
 
 type qrLoginData struct {
@@ -121,15 +137,17 @@ func (a *AuthService) LoginQR(ctx context.Context, options LoginQROptions) error
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.client.isAuthenticated() && !options.Force {
-		if a.client.SendToMeID().IsEmpty() {
-			if _, err := a.GetLoginInfo(ctx); err == nil {
-				_ = a.client.persistSession()
-			}
+		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := a.refreshSessionLocked(refreshCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("zalo: refresh saved session: %w", err)
 		}
+		a.notifyState(options, QRStateAuthenticated)
 		return nil
 	}
-	if options.OnState == nil && !options.PrintTerminal && options.SavePNGPath == "" {
-		return errors.New("zalo: QR output is required; enable PrintTerminal or set SavePNGPath")
+	if options.OnState == nil && options.OnQRImage == nil && !options.PrintTerminal && options.SavePNGPath == "" {
+		return errors.New("zalo: QR output is required; set OnQRImage, PrintTerminal or SavePNGPath")
 	}
 	if options.PrintTerminal && a.client.output == nil {
 		return errors.New("zalo: terminal output is unavailable")
@@ -140,12 +158,8 @@ func (a *AuthService) LoginQR(ctx context.Context, options LoginQROptions) error
 	a.client.mu.Lock()
 	a.client.authenticated = false
 	a.client.mu.Unlock()
-	if options.Force {
-		a.client.jar.Clear()
-		a.client.http.ClearDecryptKey()
-		a.client.mu.Lock()
-		a.client.session.DecryptKey = ""
-		a.client.mu.Unlock()
+	if options.Force || a.client.http.DecryptKey() != "" {
+		a.resetSession()
 	}
 	a.notifyState(options, QRStateRequesting)
 	if _, err := a.GetServerInfo(ctx); err != nil {
@@ -197,6 +211,9 @@ func (a *AuthService) LoginQR(ctx context.Context, options LoginQROptions) error
 	if err := a.validatePollURL(qrData.waitConfirm()); err != nil {
 		return err
 	}
+	if options.OnScanned != nil {
+		options.OnScanned(parseQRScanInfo(scanData))
+	}
 	a.notifyState(options, QRStateWaitingConfirm)
 
 	loginData, err := a.pollLoginConfirmation(ctx, qrData)
@@ -221,9 +238,14 @@ func (a *AuthService) LoginQR(ctx context.Context, options LoginQROptions) error
 	if err := a.client.jar.SetAppCookie(confirmed.ZPWSek); err != nil {
 		return fmt.Errorf("zalo: store login cookie: %w", err)
 	}
-	if !confirmed.UID.IsEmpty() {
+	if !confirmed.UID.IsEmpty() || confirmed.DKey != "" {
 		a.client.mu.Lock()
-		a.client.session.SelfID = confirmed.UID
+		if !confirmed.UID.IsEmpty() {
+			a.client.session.SelfID = confirmed.UID
+		}
+		if dkey := strings.TrimSpace(confirmed.DKey); dkey != "" {
+			a.client.session.RawUIN = model.ID(dkey)
+		}
 		a.client.mu.Unlock()
 	}
 	if err := a.loadLoginInfo(ctx); err != nil {
@@ -234,6 +256,18 @@ func (a *AuthService) LoginQR(ctx context.Context, options LoginQROptions) error
 	}
 	a.notifyState(options, QRStateAuthenticated)
 	return nil
+}
+
+func parseQRScanInfo(raw json.RawMessage) QRScanInfo {
+	info := QRScanInfo{
+		Avatar:      fieldString(raw, "avatar", "avatar_url"),
+		DisplayName: fieldString(raw, "display_name", "displayName"),
+		UID:         model.ID(fieldString(raw, "uid")),
+	}
+	if len(raw) > 0 {
+		info.Raw = append(json.RawMessage(nil), raw...)
+	}
+	return info
 }
 
 func (a *AuthService) GetServerInfo(ctx context.Context) (json.RawMessage, error) {
@@ -260,6 +294,7 @@ func (a *AuthService) GetServerInfo(ctx context.Context) (json.RawMessage, error
 			return nil, fmt.Errorf("zalo: decode server info: %w", err)
 		}
 		a.client.registry.IngestServerConfig(config)
+		a.client.ingestServerInfoConfig(config)
 	}
 	return append(json.RawMessage(nil), env.Data...), nil
 }
@@ -271,26 +306,52 @@ func (a *AuthService) LoginSession(ctx context.Context, snapshot SessionSnapshot
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if snapshot.Version != 0 && snapshot.Version != sessionSnapshotVersion {
+		return ErrUnsupportedSessionVersion
+	}
 	if len(snapshot.Cookies) == 0 {
 		return errors.New("zalo: session snapshot has no cookies")
 	}
 	if snapshot.DecryptKey == "" {
 		return ErrMissingDecryptKey
 	}
-	if err := a.client.jar.Import(snapshot.Cookies); err != nil {
+	if err := crypto.ValidateSessionKey(snapshot.DecryptKey); err != nil {
+		return err
+	}
+	jar, err := httpclient.NewSessionJar()
+	if err != nil {
+		return err
+	}
+	if err := jar.Import(snapshot.Cookies); err != nil {
+		return err
+	}
+	if jar.ZPWSek() == "" {
+		return ErrNotAuthenticated
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.resetSession()
+	if err := a.client.jar.Import(jar.Export()); err != nil {
 		return err
 	}
 	if err := a.client.http.SetDecryptKey(snapshot.DecryptKey); err != nil {
 		return err
 	}
-	if snapshot.IMEI != "" {
-		a.client.http.SetIdentity(snapshot.IMEI, snapshot.ComputerName, snapshot.FirstLaunchTime)
-	}
+	a.client.http.SetIdentity(snapshot.IMEI, snapshot.ComputerName, snapshot.FirstLaunchTime)
 	if snapshot.Language != "" {
 		a.client.http.SetLanguage(snapshot.Language)
 	}
+	// Persist the effective device identity even for partial session imports.
+	snapshot.IMEI, snapshot.ComputerName, snapshot.Language, snapshot.FirstLaunchTime = a.client.http.Identity()
 	a.client.registry.RestoreVersions(snapshot.ZPWVersion, snapshot.ZPWType, snapshot.LoginType)
+	snapshot.ZPWVersion, snapshot.ZPWType, snapshot.LoginType = a.client.registry.Versions()
 	a.client.registry.RestoreServiceMap(snapshot.WSEndpoints, snapshot.ServiceDomains)
+	snapshot.Send2MeName = cloneStringMap(snapshot.Send2MeName)
+	snapshot.Send2MeLegacyName = cloneStringMap(snapshot.Send2MeLegacyName)
+	snapshot.PhoneSync = clonePhoneSyncConfig(snapshot.PhoneSync)
 	a.client.mu.Lock()
 	a.client.session = snapshot
 	a.client.authenticated = a.client.jar.ZPWSek() != ""
@@ -435,6 +496,9 @@ func (a *AuthService) presentQR(data qrLoginData, options LoginQROptions) error 
 				return fmt.Errorf("zalo: save QR image: %w", err)
 			}
 		}
+		if options.OnQRImage != nil {
+			options.OnQRImage(pngBytes)
+		}
 		if options.PrintTerminal {
 			return qr.RenderPNGTerminal(a.client.output, pngBytes)
 		}
@@ -444,13 +508,18 @@ func (a *AuthService) presentQR(data qrLoginData, options LoginQROptions) error 
 	if qrText == "" {
 		return errors.New("zalo: QR response has neither QR image nor QR text")
 	}
-	if options.SavePNGPath != "" {
+	if options.SavePNGPath != "" || options.OnQRImage != nil {
 		pngBytes, err := qr.EncodeTextPNG(qrText, 512)
 		if err != nil {
 			return err
 		}
-		if err := qr.SavePNG(options.SavePNGPath, pngBytes); err != nil {
-			return err
+		if options.SavePNGPath != "" {
+			if err := qr.SavePNG(options.SavePNGPath, pngBytes); err != nil {
+				return err
+			}
+		}
+		if options.OnQRImage != nil {
+			options.OnQRImage(pngBytes)
 		}
 	}
 	if options.PrintTerminal {
@@ -486,11 +555,52 @@ func trustedZaloHost(host string) bool {
 }
 
 func (a *AuthService) loadLoginInfo(ctx context.Context) error {
-	_, err := a.GetLoginInfo(ctx)
+	_, err := a.getLoginInfo(ctx)
 	return err
 }
 
+// RefreshSession refreshes the authenticated session from Zalo's server
+// (updating server endpoints, session decrypt key zpw_enk, and synced cookies)
+// and persists the refreshed snapshot to SessionFile.
+func (a *AuthService) RefreshSession(ctx context.Context) error {
+	if a == nil || a.client == nil {
+		return errors.New("zalo: auth service is unavailable")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.refreshSessionLocked(ctx)
+}
+
+func (a *AuthService) refreshSessionLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.client.jar.ZPWSek() == "" {
+		a.invalidateSession()
+		return ErrNotAuthenticated
+	}
+	if err := a.client.jar.SyncAppCookies(); err != nil {
+		return err
+	}
+	if _, err := a.GetServerInfo(ctx); err != nil {
+		return fmt.Errorf("zalo: refresh server info: %w", err)
+	}
+	if _, err := a.getLoginInfo(ctx); err != nil {
+		return err
+	}
+	if err := a.client.jar.SyncAppCookies(); err != nil {
+		return err
+	}
+	return a.client.persistSession()
+}
+
 func (a *AuthService) GetLoginInfo(ctx context.Context) (json.RawMessage, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.getLoginInfo(ctx)
+}
+
+func (a *AuthService) getLoginInfo(ctx context.Context) (json.RawMessage, error) {
 	imei, computerName, language, _ := a.client.http.Identity()
 	payload := map[string]any{
 		"imei": imei, "computer_name": computerName, "language": language, "ts": time.Now().UnixMilli(), "info": `{"cpu":{},"memory":{}}`,
@@ -500,7 +610,15 @@ func (a *AuthService) GetLoginInfo(ctx context.Context) (json.RawMessage, error)
 		return nil, err
 	}
 	if err := checkEnvelope(env, 11134); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && !errors.Is(err, ErrRateLimited) {
+			a.invalidateSession()
+		}
 		return nil, err
+	}
+	if a.client.jar.ZPWSek() == "" {
+		a.invalidateSession()
+		return nil, ErrNotAuthenticated
 	}
 	var info struct {
 		UID        model.ID        `json:"uid"`
@@ -528,12 +646,28 @@ func (a *AuthService) GetLoginInfo(ctx context.Context) (json.RawMessage, error)
 	if selfID.IsEmpty() {
 		selfID = info.DKey
 	}
+	rawUIN := info.DKey
+	if rawUIN.IsEmpty() {
+		rawUIN = info.UIN
+	}
 	if len(info.Config) > 0 && string(info.Config) != "null" {
 		var config map[string]any
 		if err := json.Unmarshal(info.Config, &config); err != nil {
 			return nil, fmt.Errorf("zalo: decode login server config: %w", err)
 		}
 		a.client.registry.IngestServerConfig(config)
+		a.client.ingestServerInfoConfig(config)
+		if rawUIN.IsEmpty() {
+			if v := strings.TrimSpace(fmt.Sprint(config["dkey"])); v != "" && v != "<nil>" {
+				rawUIN = model.ID(v)
+			} else if v := strings.TrimSpace(fmt.Sprint(config["UIN"])); v != "" && v != "<nil>" {
+				rawUIN = model.ID(v)
+			}
+		}
+	}
+	var topConfig map[string]any
+	if json.Unmarshal(env.Data, &topConfig) == nil {
+		a.client.ingestServerInfoConfig(topConfig)
 	}
 	if err := a.client.http.SetDecryptKey(decryptKey); err != nil {
 		return nil, err
@@ -543,6 +677,9 @@ func (a *AuthService) GetLoginInfo(ctx context.Context) (json.RawMessage, error)
 	a.client.mu.Lock()
 	if !selfID.IsEmpty() {
 		a.client.session.SelfID = selfID
+	}
+	if !rawUIN.IsEmpty() {
+		a.client.session.RawUIN = rawUIN
 	}
 	if !info.Send2MeID.IsEmpty() {
 		a.client.session.Send2MeID = info.Send2MeID
@@ -708,7 +845,8 @@ func (a *AuthService) LoginEnterprise(ctx context.Context, req LoginEnterpriseRe
 	if req.ViewerKey != "" {
 		payload["viewerkey"] = req.ViewerKey
 	}
-	env, err := a.client.http.PreAuthRequest(ctx, http.MethodPost, "/api/enterprise/login/emailPassword", "loginemailpassword", payload, false)
+	// Use the URL at the PC call site. The static command table lists a different spelling.
+	env, err := a.client.http.PreAuthRequest(ctx, http.MethodPost, "/api/enterprise/loginEmailPassword", "loginemailpassword", payload, false)
 	if err != nil {
 		return nil, err
 	}
@@ -718,7 +856,37 @@ func (a *AuthService) LoginEnterprise(ctx context.Context, req LoginEnterpriseRe
 	return append(json.RawMessage(nil), env.Data...), nil
 }
 
+func (a *AuthService) invalidateSession() {
+	c := a.client
+	c.mu.Lock()
+	cancel := c.socketCancel
+	c.authenticated = false
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *AuthService) resetSession() {
+	a.invalidateSession()
+	c := a.client
+	c.mu.Lock()
+	c.session.SelfID = ""
+	c.session.RawUIN = ""
+	c.session.Send2MeID = ""
+	c.session.PhoneSync = nil
+	c.session.DecryptKey = ""
+	c.session.Cookies = nil
+	c.mu.Unlock()
+	c.jar.Clear()
+	c.http.ClearDecryptKey()
+	c.uploads.reset()
+	c.queueCursors.resetInMemory()
+}
+
 func (a *AuthService) Logout(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	imei, computerName, language, _ := a.client.http.Identity()
 	payload := map[string]any{
 		"time":          time.Now().Unix(),
@@ -730,10 +898,16 @@ func (a *AuthService) Logout(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return checkEnvelope(env, 12743)
+	if err := checkEnvelope(env, 12743); err != nil {
+		return err
+	}
+	a.resetSession()
+	return a.client.persistSession()
 }
 
 func (a *AuthService) LogoutV1(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	imei, computerName, _, _ := a.client.http.Identity()
 	zpwVer, zpwType, loginType := a.client.registry.Versions()
 	params := map[string]string{
@@ -749,7 +923,11 @@ func (a *AuthService) LogoutV1(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return checkEnvelope(env, 11135)
+	if err := checkEnvelope(env, 11135); err != nil {
+		return err
+	}
+	a.resetSession()
+	return a.client.persistSession()
 }
 
 func (a *AuthService) ListActiveDevices(ctx context.Context) ([]model.ActiveDevice, error) {
@@ -761,21 +939,115 @@ func (a *AuthService) ListActiveDevices(ctx context.Context) ([]model.ActiveDevi
 	if err := checkEnvelope(env, 15302); err != nil {
 		return nil, err
 	}
-	var list []model.ActiveDevice
-	if err := json.Unmarshal(env.Data, &list); err == nil {
+	return decodeActiveDevices(env.Data)
+}
+
+func decodeActiveDevices(raw json.RawMessage) ([]model.ActiveDevice, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var list []model.ActiveDevice
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, err
+		}
 		return list, nil
 	}
 	var wrapper struct {
-		Devices []model.ActiveDevice `json:"devices"`
-		Data    []model.ActiveDevice `json:"data"`
+		Devices json.RawMessage `json:"devices"`
+		Data    json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(env.Data, &wrapper); err != nil {
+	if err := json.Unmarshal(trimmed, &wrapper); err != nil {
 		return nil, err
 	}
-	if len(wrapper.Devices) > 0 {
-		return wrapper.Devices, nil
+	if len(bytes.TrimSpace(wrapper.Devices)) > 0 {
+		return decodeActiveDevicesPayload(wrapper.Devices)
 	}
-	return wrapper.Data, nil
+	if len(bytes.TrimSpace(wrapper.Data)) > 0 {
+		return decodeActiveDevicesPayload(wrapper.Data)
+	}
+	return nil, nil
+}
+
+func decodeActiveDevicesPayload(raw json.RawMessage) ([]model.ActiveDevice, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var list []model.ActiveDevice
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+	var linked struct {
+		MasterID     json.RawMessage   `json:"masterId"`
+		LastUpdateTs int64             `json:"lastUpdateTs"`
+		Companions   []json.RawMessage `json:"companions"`
+	}
+	if err := json.Unmarshal(trimmed, &linked); err != nil {
+		return nil, err
+	}
+	out := make([]model.ActiveDevice, 0, len(linked.Companions))
+	for _, entry := range linked.Companions {
+		out = append(out, decodeCompanionDevice(entry, linked.LastUpdateTs))
+	}
+	return out, nil
+}
+
+func decodeCompanionDevice(raw json.RawMessage, fallbackTS int64) model.ActiveDevice {
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	strField := func(keys ...string) string {
+		for _, k := range keys {
+			v := bytes.TrimSpace(fields[k])
+			if len(v) == 0 || bytes.Equal(v, []byte("null")) {
+				continue
+			}
+			var s string
+			if json.Unmarshal(v, &s) == nil {
+				if s != "" {
+					return s
+				}
+				continue
+			}
+			return string(v)
+		}
+		return ""
+	}
+	intField := func(keys ...string) int64 {
+		for _, k := range keys {
+			v := bytes.TrimSpace(fields[k])
+			if len(v) == 0 || bytes.Equal(v, []byte("null")) {
+				continue
+			}
+			var n int64
+			if json.Unmarshal(v, &n) == nil && n != 0 {
+				return n
+			}
+			var s string
+			if json.Unmarshal(v, &s) == nil && s != "" {
+				var parsed int64
+				if _, err := fmt.Sscan(s, &parsed); err == nil && parsed != 0 {
+					return parsed
+				}
+			}
+		}
+		return 0
+	}
+	dev := model.ActiveDevice{
+		DeviceName:  strField("deviceName", "name", "id"),
+		Platform:    strField("platform"),
+		LoginTime:   intField("loginTime", "lastUpdateTs", "expireTs"),
+		SessionInfo: strField("sessionInfo", "linkId"),
+		Raw:         append(json.RawMessage(nil), raw...),
+	}
+	if dev.LoginTime == 0 {
+		dev.LoginTime = fallbackTS
+	}
+	return dev
 }
 
 func (a *AuthService) RequestLoginPopupV2(ctx context.Context, phoneNumber, isoCountryCode string) (json.RawMessage, error) {

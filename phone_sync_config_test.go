@@ -1,0 +1,154 @@
+package zalo
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+)
+
+func TestPhoneSyncConfigUnknownDefaults(t *testing.T) {
+	var c *Client
+	got := c.PhoneSyncConfig()
+	if got.LegacyEnabledSet || got.V2EnabledSet || got.LegacyEnabled || got.V2Enabled {
+		t.Fatalf("missing config must not enable a protocol: %+v", got)
+	}
+	if !got.LegacyManualEnabled || !got.LegacyFirstLoginEnabled || !got.LegacyOverQueueEnabled || !got.V2SettingEnabled || !got.V2AutoSyncEnabled {
+		t.Fatalf("source defaults differ from upstream: %+v", got)
+	}
+}
+
+func TestPhoneSyncConfigGetServerInfoWithoutDocumentNames(t *testing.T) {
+	for _, settingsKey := range []string{"settings", "setttings"} {
+		t.Run(settingsKey, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/login/getServerInfo" {
+					t.Errorf("unexpected path %q", r.URL.Path)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"error_code": 0, "data": map[string]any{
+					settingsKey: map[string]any{"features": map[string]any{
+						"cross_setting": map[string]any{"enable": 1, "offFeature": false, "enableManual": 0, "enableFirstTimeUse": false, "enableOverQueue": false},
+						"sync_2_pc":     map[string]any{"enable": true, "enable_on_sync_source_setting": false, "auto_sync": map[string]any{"enable": false}},
+					}},
+				}})
+			}))
+			defer server.Close()
+			c, err := NewClient(Config{AuthDomain: server.URL, HTTPClient: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if _, err := c.Auth.GetServerInfo(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			got := c.PhoneSyncConfig()
+			if !got.LegacyEnabledSet || !got.LegacyEnabled || got.LegacyOffFeature || got.LegacyManualEnabled || got.LegacyFirstLoginEnabled || got.LegacyOverQueueEnabled {
+				t.Fatalf("legacy flags not ingested: %+v", got)
+			}
+			if !got.V2EnabledSet || !got.V2Enabled || got.V2SettingEnabled || got.V2AutoSyncEnabled {
+				t.Fatalf("V2 flags not ingested: %+v", got)
+			}
+		})
+	}
+}
+
+func TestPhoneSyncConfigMergePrecedenceAndInvalidValues(t *testing.T) {
+	c := &Client{}
+	c.ingestServerInfoConfig(map[string]any{
+		"setttings": map[string]any{"features": map[string]any{"sync_2_pc": map[string]any{"enable": false}}},
+		"settings": map[string]any{
+			"features":      map[string]any{"sync_2_pc": map[string]any{"enable": true}},
+			"cross_setting": map[string]any{"enable": true, "enableManual": false},
+		},
+	})
+	got := c.PhoneSyncConfig()
+	if !got.V2EnabledSet || got.V2Enabled || !got.LegacyEnabledSet || !got.LegacyEnabled || got.LegacyManualEnabled {
+		t.Fatalf("upstream source precedence not preserved: %+v", got)
+	}
+	c.ingestServerInfoConfig(map[string]any{"settings": map[string]any{"features": map[string]any{
+		"cross_setting": map[string]any{"offFeature": true},
+		"sync_2_pc":     map[string]any{"enable_on_sync_source_setting": false},
+	}}})
+	got = c.PhoneSyncConfig()
+	if !got.LegacyEnabled || !got.LegacyOffFeature || got.LegacyManualEnabled || got.V2Enabled || got.V2SettingEnabled {
+		t.Fatalf("partial server update discarded prior flags: %+v", got)
+	}
+	before := got
+	c.ingestServerInfoConfig(map[string]any{"settings": map[string]any{"features": map[string]any{
+		"cross_setting": nil, "sync_2_pc": "invalid",
+	}}})
+	if got = c.PhoneSyncConfig(); got != before {
+		t.Fatalf("null or malformed objects changed selected flags: before=%+v after=%+v", before, got)
+	}
+	c.ingestServerInfoConfig(map[string]any{"settings": map[string]any{"features": map[string]any{
+		"sync_2_pc": map[string]any{"enable": "invalid", "auto_sync": nil},
+	}}})
+	if got = c.PhoneSyncConfig(); got != before {
+		t.Fatalf("malformed field changed valid config: before=%+v after=%+v", before, got)
+	}
+}
+
+func TestPhoneSyncConfigPersistAndSnapshotIsolation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	c, err := NewClient(Config{SessionFile: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.ingestServerInfoConfig(map[string]any{"settings": map[string]any{"features": map[string]any{
+		"sync_2_pc": map[string]any{"enable": true, "enable_on_sync_source_setting": false},
+	}}})
+	want := c.PhoneSyncConfig()
+	snap := c.Session()
+	if snap.PhoneSync == nil {
+		t.Fatal("known sync flags absent from session snapshot")
+	}
+	snap.PhoneSync.V2Enabled = false
+	if got := c.PhoneSyncConfig(); got != want {
+		t.Fatalf("returned session aliases live flags: %+v", got)
+	}
+	if err := c.persistSession(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewClient(Config{SessionFile: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloaded.Close()
+	if got := reloaded.PhoneSyncConfig(); got != want {
+		t.Fatalf("saved flags changed after reload: got=%+v want=%+v", got, want)
+	}
+}
+
+func TestPhoneSyncConfigEmptyTypoFeaturesTakePrecedence(t *testing.T) {
+	c := &Client{}
+	c.ingestServerInfoConfig(map[string]any{
+		"setttings": map[string]any{"features": map[string]any{}},
+		"settings": map[string]any{"features": map[string]any{
+			"sync_2_pc": map[string]any{"enable": true},
+		}},
+	})
+	if got := c.PhoneSyncConfig(); got.V2EnabledSet || got.V2Enabled {
+		t.Fatalf("empty higher-priority features object was skipped: %+v", got)
+	}
+}
+
+func TestPhoneSyncConfigResetDoesNotLeakAcrossAccounts(t *testing.T) {
+	c, err := NewClient(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.ingestServerInfoConfig(map[string]any{"settings": map[string]any{"features": map[string]any{
+		"sync_2_pc": map[string]any{"enable": true},
+	}}})
+	if !c.PhoneSyncConfig().V2EnabledSet {
+		t.Fatal("test fixture did not ingest initial flags")
+	}
+	c.Auth.resetSession()
+	if got := c.PhoneSyncConfig(); got.V2EnabledSet || got.V2Enabled || got.LegacyEnabledSet {
+		t.Fatalf("account reset retained old account flags: %+v", got)
+	}
+}

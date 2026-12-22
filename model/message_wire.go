@@ -10,42 +10,60 @@ import (
 
 func (m *Message) UnmarshalJSON(data []byte) error {
 	type wireMessage struct {
-		ActionID    ID              `json:"actionId,omitempty"`
-		MsgID       ID              `json:"msgId"`
-		CliMsgID    ID              `json:"cliMsgId"`
-		MsgType     MsgType         `json:"msgType"`
-		UIDFrom     ID              `json:"uidFrom"`
-		IDTo        ID              `json:"idTo"`
-		SenderName  string          `json:"dName,omitempty"`
-		Content     json.RawMessage `json:"content"`
-		Quote       json.RawMessage `json:"quote,omitempty"`
-		Mentions    json.RawMessage `json:"mentions,omitempty"`
-		Status      int             `json:"status,omitempty"`
-		TimestampMS json.RawMessage `json:"ts"`
-		TTL         int64           `json:"ttl,omitempty"`
-		IsGroup     bool            `json:"isGroup,omitempty"`
-		IsE2EE      bool            `json:"isE2EE,omitempty"`
+		ActionID       ID              `json:"actionId,omitempty"`
+		MsgID          ID              `json:"msgId"`
+		GlobalMsgID    ID              `json:"globalMsgId,omitempty"`
+		GlobalMsgIDAlt ID              `json:"global_msg_id,omitempty"`
+		RealMsgID      ID              `json:"realMsgId,omitempty"`
+		CliMsgID       ID              `json:"cliMsgId"`
+		MsgType        MsgType         `json:"msgType"`
+		UIDFrom        ID              `json:"uidFrom"`
+		IDTo           ID              `json:"idTo"`
+		SenderName     string          `json:"dName,omitempty"`
+		Content        json.RawMessage `json:"content"`
+		Quote          json.RawMessage `json:"quote,omitempty"`
+		Mentions       json.RawMessage `json:"mentions,omitempty"`
+		Status         json.RawMessage `json:"status,omitempty"`
+		TimestampMS    json.RawMessage `json:"ts"`
+		TTL            json.RawMessage `json:"ttl,omitempty"`
+		IsGroup        json.RawMessage `json:"isGroup,omitempty"`
+		IsE2EE         json.RawMessage `json:"isE2EE,omitempty"`
 	}
 	var wire wireMessage
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
+	globalID := wire.GlobalMsgID
+	if globalID.IsEmpty() {
+		globalID = wire.GlobalMsgIDAlt
+	}
+	if globalID.IsEmpty() {
+		globalID = wire.RealMsgID
+	}
+	msgID := wire.MsgID
+	if msgID.IsEmpty() && !globalID.IsEmpty() {
+		msgID = globalID
+	}
+	if globalID.IsEmpty() {
+		globalID = msgID
+	}
 	*m = Message{
-		ActionID:   wire.ActionID,
-		MsgID:      wire.MsgID,
-		CliMsgID:   wire.CliMsgID.String(),
-		MsgType:    wire.MsgType,
-		UIDFrom:    wire.UIDFrom,
-		IDTo:       wire.IDTo,
-		SenderName: wire.SenderName,
-		RawContent: append(json.RawMessage(nil), wire.Content...),
-		Quote:      parseQuoteData(wire.Quote),
-		Mentions:   parseMentions(wire.Mentions),
-		Status:     wire.Status,
-		TTL:        wire.TTL,
-		IsGroup:    wire.IsGroup,
-		IsE2EE:     wire.IsE2EE,
-		Raw:        append(json.RawMessage(nil), data...),
+		ActionID:    wire.ActionID,
+		MsgID:       msgID,
+		GlobalMsgID: globalID,
+		CliMsgID:    wire.CliMsgID.String(),
+		MsgType:     wire.MsgType,
+		UIDFrom:     wire.UIDFrom,
+		IDTo:        wire.IDTo,
+		SenderName:  wire.SenderName,
+		RawContent:  append(json.RawMessage(nil), wire.Content...),
+		Quote:       parseQuoteData(wire.Quote),
+		Mentions:    parseMentions(wire.Mentions),
+		Status:      int(parseTimestamp(wire.Status)),
+		TTL:         parseTimestamp(wire.TTL),
+		IsGroup:     parseWireBool(wire.IsGroup),
+		IsE2EE:      parseWireBool(wire.IsE2EE),
+		Raw:         append(json.RawMessage(nil), data...),
 	}
 	m.TimestampMS = parseTimestamp(wire.TimestampMS)
 	m.Timestamp = time.UnixMilli(m.TimestampMS)
@@ -67,8 +85,10 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 					MediaJSON:   firstString(value, "params"),
 				}
 			}
+		case []any:
+			m.Content, m.Attachment = decodeArrayContent(value, wire.Content)
 		default:
-			m.Content = string(wire.Content)
+			// Preserve raw JSON in m.RawContent without leaking raw JSON into m.Content.
 		}
 	}
 	return nil
@@ -82,11 +102,35 @@ func parseTimestamp(raw json.RawMessage) int64 {
 	if json.Unmarshal(raw, &number) == nil {
 		return number
 	}
+	var floatVal float64
+	if json.Unmarshal(raw, &floatVal) == nil {
+		return int64(floatVal)
+	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		number, _ = strconv.ParseInt(text, 10, 64)
 	}
 	return number
+}
+
+func parseWireBool(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var b bool
+	if json.Unmarshal(trimmed, &b) == nil {
+		return b
+	}
+	var n int64
+	if json.Unmarshal(trimmed, &n) == nil {
+		return n != 0
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return s == "1" || s == "true" || s == "TRUE"
+	}
+	return false
 }
 
 func parseQuoteData(raw json.RawMessage) *QuoteData {
@@ -144,6 +188,54 @@ func parseMentions(raw json.RawMessage) []Mention {
 		return list
 	}
 	return nil
+}
+
+func decodeArrayContent(items []any, raw json.RawMessage) (string, *Attachment) {
+	var headerObj map[string]any
+	var firstObj map[string]any
+	var firstText string
+	for _, entry := range items {
+		switch el := entry.(type) {
+		case map[string]any:
+			if firstObj == nil {
+				firstObj = el
+			}
+			text := firstString(el, "title", "description", "desc", "text")
+			elType := firstString(el, "type")
+			if elType == "l.a.header.full" || elType == "l.a.header.only" {
+				if headerObj == nil {
+					headerObj = el
+				}
+				if text != "" {
+					att := decodeAttachment(el)
+					if att != nil && len(raw) > 0 {
+						att.Raw = append(json.RawMessage(nil), raw...)
+					}
+					return text, att
+				}
+			}
+			if firstText == "" && text != "" {
+				firstText = text
+				firstObj = el
+			}
+		case string:
+			if firstText == "" && el != "" {
+				firstText = el
+			}
+		}
+	}
+	chosen := headerObj
+	if chosen == nil {
+		chosen = firstObj
+	}
+	var att *Attachment
+	if chosen != nil {
+		att = decodeAttachment(chosen)
+		if att != nil && len(raw) > 0 {
+			att.Raw = append(json.RawMessage(nil), raw...)
+		}
+	}
+	return firstText, att
 }
 
 func decodeAttachment(value map[string]any) *Attachment {

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -59,14 +60,34 @@ func main() {
 	}
 }
 
+type liveChecks struct {
+	smoke    bool
+	testSelf bool
+	peer     model.ID
+}
+
+func (o *liveChecks) register(fs *flag.FlagSet) {
+	fs.BoolVar(&o.smoke, "smoke", false, "run read-only API checks and keepalive after login")
+	fs.BoolVar(&o.testSelf, "test-self", false, "send test messages to yourself, react and attempt to undo them")
+	fs.Func("peer", "send real test messages, media and calls to this peer UID", func(uid string) error {
+		n, err := strconv.ParseUint(uid, 10, 64)
+		if err != nil || n == 0 {
+			return errors.New("peer must be a positive numeric UID")
+		}
+		o.peer = model.ID(uid)
+		return nil
+	})
+}
+
 func run() error {
 	sessionPath := flag.String("session", "session.json", "private session file")
 	qrPath := flag.String("qr", "login-qr.png", "PNG copy of the current login QR")
 	proxyURL := flag.String("proxy", "", "optional HTTP or SOCKS5 proxy URL")
 	forceQR := flag.Bool("force-qr", false, "request a fresh QR instead of using saved credentials")
-	listen := flag.Bool("listen", true, "verify WebSocket after login; never send messages")
-	verifyExit := flag.Bool("verify-exit", false, "exit after smoke tests and WebSocket connection verification")
-	peerUID := flag.String("peer", "", "optional peer UID to run live peer media/undo/call tests against")
+	listen := flag.Bool("listen", true, "connect to WebSocket after login")
+	verifyExit := flag.Bool("verify-exit", false, "exit after WebSocket connection verification")
+	var checks liveChecks
+	checks.register(flag.CommandLine)
 	address := flag.String("ui", "127.0.0.1:0", "loopback address for the QR page")
 	wait := flag.Duration("wait", 30*time.Minute, "maximum time to wait for phone login")
 	flag.Parse()
@@ -95,9 +116,9 @@ func run() error {
 		return err
 	}
 	defer client.Close()
-	client.Handle.OnConnected(func(_ context.Context, ev event.Connected) {
-		status.update("connected", "Đã đăng nhập và kết nối WebSocket. Chưa gửi tin nhắn nào.", false)
-		fmt.Printf("WebSocket connected (%s). No message has been sent.\n", ev.Endpoint)
+	client.Handle.OnConnected(func(_ context.Context, _ event.Connected) {
+		status.update("connected", "Đã đăng nhập và kết nối WebSocket.", false)
+		fmt.Println("WebSocket connected.")
 		if *verifyExit {
 			stop()
 		}
@@ -154,10 +175,14 @@ func run() error {
 		options.Force = true
 	}
 	fmt.Println("Login completed; private session saved.")
-	status.update("authenticated", "Đăng nhập thành công. Đang chạy test toàn bộ API read-only + WebSocket...", false)
-	runSmokeTests(ctx, client, status)
-	if *peerUID != "" {
-		runPeerTests(ctx, client, model.ID(*peerUID))
+	status.update("authenticated", "Đăng nhập thành công.", false)
+	if checks.smoke || checks.testSelf {
+		runSmokeTests(ctx, client, status, checks.testSelf)
+	}
+	if !checks.peer.IsEmpty() {
+		status.update("peer_testing", "Đang gửi tin, tệp và gọi thử đến tài khoản đã chỉ định.", false)
+		runPeerTests(ctx, client, checks.peer)
+		status.update("peer_tested", "Đã chạy xong kiểm thử với tài khoản chỉ định. Xem kết quả trong terminal.", false)
 	}
 	if *listen {
 		if err := client.Listen(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -172,7 +197,7 @@ func run() error {
 	return nil
 }
 
-func runSmokeTests(ctx context.Context, client *zalo.Client, status *loginStatus) {
+func runSmokeTests(ctx context.Context, client *zalo.Client, status *loginStatus, testSelf bool) {
 	type check struct {
 		name string
 		fn   func(context.Context) error
@@ -194,7 +219,10 @@ func runSmokeTests(ctx context.Context, client *zalo.Client, status *loginStatus
 		{"Friend.ListRecommendsV2", func(c context.Context) error { _, err := client.Friend.ListRecommendsV2(c); return err }},
 		{"Friend.ListSentRequests", func(c context.Context) error { _, err := client.Friend.ListSentRequests(c); return err }},
 		{"Friend.GetLastReadContactTab", func(c context.Context) error { _, err := client.Friend.GetLastReadContactTab(c); return err }},
-		{"Friend.ListBlockedV2", func(c context.Context) error { _, err := client.Friend.ListBlockedV2(c, zalo.FriendBlockListReq{}); return err }},
+		{"Friend.ListBlockedV2", func(c context.Context) error {
+			_, err := client.Friend.ListBlockedV2(c, zalo.FriendBlockListReq{})
+			return err
+		}},
 		{"Conv.GetUnreadMarks", func(c context.Context) error { _, err := client.Conv.GetUnreadMarks(c); return err }},
 		{"Conv.ListPinned", func(c context.Context) error { _, err := client.Conv.ListPinned(c); return err }},
 		{"Conv.ListHidden", func(c context.Context) error { _, err := client.Conv.ListHidden(c); return err }},
@@ -215,110 +243,113 @@ func runSmokeTests(ctx context.Context, client *zalo.Client, status *loginStatus
 		{"Message.KeepAlive", func(c context.Context) error { return client.Message.KeepAlive(c) }},
 		{"Message.FetchImportant", func(c context.Context) error { _, err := client.Message.FetchImportant(c, 0, 20); return err }},
 	}
-	selfID := client.SelfID()
-	var sentMsg *model.SendResult
-	var quotedMsg *model.SendResult
-	var linkMsg *model.SendResult
-	checks = append(checks,
-		check{"Message.Typing", func(c context.Context) error {
-			return client.Message.Typing(c, selfID)
-		}},
-		check{"Message.ParseLink", func(c context.Context) error {
-			_, err := client.Message.ParseLink(c, "https://zalo.me")
-			return err
-		}},
-		check{"Message.SendText", func(c context.Context) error {
-			res, err := client.Message.SendText(c, zalo.SendTextReq{ToUID: selfID, Text: "[zalo-api smoke test]"})
-			if err != nil {
+	if testSelf {
+		status.update("testing", "Đang gửi tin thử cho chính tài khoản và kiểm tra thu hồi.", false)
+		selfID := client.SelfID()
+		var sentMsg *model.SendResult
+		var quotedMsg *model.SendResult
+		var linkMsg *model.SendResult
+		checks = append(checks,
+			check{"Message.Typing", func(c context.Context) error {
+				return client.Message.Typing(c, selfID)
+			}},
+			check{"Message.ParseLink", func(c context.Context) error {
+				_, err := client.Message.ParseLink(c, "https://zalo.me")
 				return err
-			}
-			sentMsg = res
-			if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
-				return errors.New("empty msgId from SendText")
-			}
-			return nil
-		}},
-		check{"Message.GetStatus", func(c context.Context) error {
-			if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
-				return errors.New("no sent message for GetStatus")
-			}
-			_, err := client.Message.GetStatus(c, selfID, sentMsg.MsgID, sentMsg.ClientID)
-			return err
-		}},
-		check{"Message.React", func(c context.Context) error {
-			if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
-				return errors.New("no sent message to react to")
-			}
-			_, err := client.Message.React(c, zalo.ReactReq{
-				ToUID:    selfID,
-				MsgID:    sentMsg.MsgID,
-				CliMsgID: sentMsg.ClientID,
-				Icon:     model.ReactHeart,
-			})
-			return err
-		}},
-		check{"Message.Quote", func(c context.Context) error {
-			if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
-				return errors.New("no sent message to quote")
-			}
-			res, err := client.Message.Quote(c, zalo.SendQuoteReq{
-				ToUID: selfID,
-				Text:  "[zalo-api quote smoke test]",
-				Quote: model.QuoteRef{
-					OwnerUID:   selfID,
-					MsgID:      sentMsg.MsgID,
-					CliMsgID:   sentMsg.ClientID,
-					CliMsgType: 1,
-					Timestamp:  time.Now().UnixMilli(),
-					Text:       "[zalo-api smoke test]",
-				},
-			})
-			if err != nil {
-				return err
-			}
-			quotedMsg = res
-			if quotedMsg == nil || quotedMsg.MsgID.IsEmpty() {
-				return errors.New("empty msgId from Quote")
-			}
-			return nil
-		}},
-		check{"Message.SendLink", func(c context.Context) error {
-			res, err := client.Message.SendLink(c, zalo.SendLinkReq{
-				ToUID:       selfID,
-				Text:        "https://zalo.me",
-				URL:         "https://zalo.me",
-				Title:       "Zalo",
-				Description: "Zalo PC",
-				Source:      "zalo.me",
-				Media:       map[string]any{},
-			})
-			if err != nil {
-				return err
-			}
-			linkMsg = res
-			if linkMsg == nil || linkMsg.MsgID.IsEmpty() {
-				return errors.New("empty msgId from SendLink")
-			}
-			return nil
-		}},
-		check{"Message.Undo", func(c context.Context) error {
-			if linkMsg != nil && !linkMsg.MsgID.IsEmpty() {
-				if _, err := client.Message.Undo(c, zalo.UndoReq{ToUID: selfID, MsgID: linkMsg.MsgID, CliMsgID: linkMsg.ClientID}); err != nil {
+			}},
+			check{"Message.SendText", func(c context.Context) error {
+				res, err := client.Message.SendText(c, zalo.SendTextReq{ToUID: selfID, Text: "[zalo-api smoke test]"})
+				if err != nil {
 					return err
 				}
-			}
-			if quotedMsg != nil && !quotedMsg.MsgID.IsEmpty() {
-				if _, err := client.Message.Undo(c, zalo.UndoReq{ToUID: selfID, MsgID: quotedMsg.MsgID, CliMsgID: quotedMsg.ClientID}); err != nil {
+				sentMsg = res
+				if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
+					return errors.New("empty msgId from SendText")
+				}
+				return nil
+			}},
+			check{"Message.GetStatus", func(c context.Context) error {
+				if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
+					return errors.New("no sent message for GetStatus")
+				}
+				_, err := client.Message.GetStatus(c, selfID, sentMsg.MsgID, sentMsg.ClientID)
+				return err
+			}},
+			check{"Message.React", func(c context.Context) error {
+				if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
+					return errors.New("no sent message to react to")
+				}
+				_, err := client.Message.React(c, zalo.ReactReq{
+					ToUID:    selfID,
+					MsgID:    sentMsg.MsgID,
+					CliMsgID: sentMsg.ClientID,
+					Icon:     model.ReactHeart,
+				})
+				return err
+			}},
+			check{"Message.Quote", func(c context.Context) error {
+				if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
+					return errors.New("no sent message to quote")
+				}
+				res, err := client.Message.Quote(c, zalo.SendQuoteReq{
+					ToUID: selfID,
+					Text:  "[zalo-api quote smoke test]",
+					Quote: model.QuoteRef{
+						OwnerUID:   selfID,
+						MsgID:      sentMsg.MsgID,
+						CliMsgID:   sentMsg.ClientID,
+						CliMsgType: 1,
+						Timestamp:  time.Now().UnixMilli(),
+						Text:       "[zalo-api smoke test]",
+					},
+				})
+				if err != nil {
 					return err
 				}
-			}
-			if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
-				return errors.New("no sent message to undo")
-			}
-			_, err := client.Message.Undo(c, zalo.UndoReq{ToUID: selfID, MsgID: sentMsg.MsgID, CliMsgID: sentMsg.ClientID})
-			return err
-		}},
-	)
+				quotedMsg = res
+				if quotedMsg == nil || quotedMsg.MsgID.IsEmpty() {
+					return errors.New("empty msgId from Quote")
+				}
+				return nil
+			}},
+			check{"Message.SendLink", func(c context.Context) error {
+				res, err := client.Message.SendLink(c, zalo.SendLinkReq{
+					ToUID:       selfID,
+					Text:        "https://zalo.me",
+					URL:         "https://zalo.me",
+					Title:       "Zalo",
+					Description: "Zalo PC",
+					Source:      "zalo.me",
+					Media:       map[string]any{},
+				})
+				if err != nil {
+					return err
+				}
+				linkMsg = res
+				if linkMsg == nil || linkMsg.MsgID.IsEmpty() {
+					return errors.New("empty msgId from SendLink")
+				}
+				return nil
+			}},
+			check{"Message.Undo", func(c context.Context) error {
+				if linkMsg != nil && !linkMsg.MsgID.IsEmpty() {
+					if _, err := client.Message.Undo(c, zalo.UndoReq{ToUID: selfID, MsgID: linkMsg.MsgID, CliMsgID: linkMsg.ClientID}); err != nil {
+						return err
+					}
+				}
+				if quotedMsg != nil && !quotedMsg.MsgID.IsEmpty() {
+					if _, err := client.Message.Undo(c, zalo.UndoReq{ToUID: selfID, MsgID: quotedMsg.MsgID, CliMsgID: quotedMsg.ClientID}); err != nil {
+						return err
+					}
+				}
+				if sentMsg == nil || sentMsg.MsgID.IsEmpty() {
+					return errors.New("no sent message to undo")
+				}
+				_, err := client.Message.Undo(c, zalo.UndoReq{ToUID: selfID, MsgID: sentMsg.MsgID, CliMsgID: sentMsg.ClientID})
+				return err
+			}},
+		)
+	}
 	passed := 0
 	failed := 0
 	fmt.Println("=== Running Live API Smoke Tests ===")
@@ -334,7 +365,7 @@ func runSmokeTests(ctx context.Context, client *zalo.Client, status *loginStatus
 			fmt.Printf("[PASS] %s\n", chk.name)
 		}
 	}
-	summary := fmt.Sprintf("API Smoke Tests: %d/%d PASS (%d FAIL). Đang mở kết nối WebSocket...", passed, len(checks), failed)
+	summary := fmt.Sprintf("API Smoke Tests: %d/%d PASS (%d FAIL).", passed, len(checks), failed)
 	fmt.Println(summary)
 	status.update("smoke_tested", summary, false)
 }
@@ -738,5 +769,5 @@ func serveQRPage(address, qrFile string, status *loginStatus) (string, func(), e
 const qrPageHTML = `<!doctype html>
 <html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Zalo API — Đăng nhập QR</title>
 <style>body{margin:0;background:#f1f5fb;color:#142338;font:17px system-ui,sans-serif}main{max-width:600px;margin:40px auto;padding:28px;text-align:center;background:white;border-radius:18px}h1{font-size:27px;margin:8px}#qr{width:min(420px,90%);height:auto;image-rendering:pixelated}#state{font-size:14px;color:#52667a}#message{min-height:50px}small{display:block;margin-top:24px;color:#52667a;line-height:1.6}</style></head>
-<body><main><h1>Đăng nhập Zalo API</h1><p id="message">Đang chuẩn bị mã QR…</p><img id="qr" alt="Mã QR đăng nhập Zalo" hidden><p id="state">starting</p><small>Trang chỉ chạy trên máy này. Quét bằng Zalo trên điện thoại và xác nhận đăng nhập.<br>Chương trình không tự gửi tin nhắn. Không chia sẻ QR hoặc file session.</small></main>
+<body><main><h1>Đăng nhập Zalo API</h1><p id="message">Đang chuẩn bị mã QR…</p><img id="qr" alt="Mã QR đăng nhập Zalo" hidden><p id="state">starting</p><small>Trang chỉ chạy trên máy này. Quét bằng Zalo trên điện thoại và xác nhận đăng nhập.<br>Chỉ gửi tin thử khi bật -test-self hoặc -peer. Không chia sẻ QR hoặc file session.</small></main>
 <script>let generation=-1;async function refresh(){try{const s=await(await fetch('/status',{cache:'no-store'})).json();document.getElementById('message').textContent=s.message;document.getElementById('state').textContent=s.state;const img=document.getElementById('qr');img.hidden=!s.hasQR;if(s.hasQR&&generation!==s.generation){generation=s.generation;img.src='/qr.png?generation='+generation}}catch(e){document.getElementById('message').textContent='Chương trình đã dừng. Hãy chạy lại để lấy QR.';document.getElementById('qr').hidden=true}}refresh();setInterval(refresh,1000);</script></body></html>`

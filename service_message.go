@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +49,8 @@ func reactionTypeForIcon(icon model.ReactionIcon, explicit int) int {
 		return explicit
 	}
 	switch icon {
+	case model.ReactClear:
+		return -1
 	case model.ReactHaha:
 		return 0
 	case model.ReactCry:
@@ -81,11 +86,14 @@ type SendTextReq struct {
 }
 
 type SendQuoteReq struct {
-	ToUID    model.ID
-	Text     string
-	Quote    model.QuoteRef
-	TTL      int64
-	ClientID string
+	ToUID        model.ID
+	Text         string
+	Quote        model.QuoteRef
+	Styles       []model.StyleSpan
+	TextProperty string
+	Urgency      model.Urgency
+	TTL          int64
+	ClientID     string
 }
 
 type SendLinkReq struct {
@@ -163,11 +171,24 @@ type MultiUndoReq struct {
 	ClientID int64
 }
 
+// DeleteMsgItem matches a single entry in Zalo PC's infoMsgsDel array
+// for /api/message/delete (11779) and /api/group/deletemsg (11834).
+type DeleteMsgItem struct {
+	CliMsgID    string   `json:"cliMsgId"`
+	GlobalMsgID model.ID `json:"globalMsgId"`
+	OwnerID     model.ID `json:"ownerId"`
+	DestID      model.ID `json:"destId,omitempty"`
+}
+
 type DeleteMsgReq struct {
 	ToUID    model.ID
 	MsgID    model.ID
 	CliMsgID string
 	OnlyMe   int
+	OwnerID  model.ID
+	DestID   model.ID
+	ClientID string
+	Msgs     []DeleteMsgItem
 }
 
 type ReceiptReq struct {
@@ -288,6 +309,18 @@ func (s *MessageService) Quote(ctx context.Context, req SendQuoteReq) (*model.Se
 	if req.Quote.AttachJSON != "" {
 		payload["qmsgAttach"] = req.Quote.AttachJSON
 	}
+	if req.Urgency != model.UrgencyNormal {
+		payload["metaData"] = map[string]any{"urgency": int(req.Urgency)}
+	}
+	if len(req.Styles) > 0 {
+		encoded, err := json.Marshal(map[string]any{"styles": req.Styles, "ver": 0})
+		if err != nil {
+			return nil, err
+		}
+		payload["textProperties"] = string(encoded)
+	} else if req.TextProperty != "" {
+		payload["textProperties"] = req.TextProperty
+	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/quote", 11771, payload, nil)
 	if err != nil {
 		return nil, err
@@ -342,15 +375,102 @@ func (s *MessageService) SendLink(ctx context.Context, req SendLinkReq) (*model.
 	return decodeSendResult(env.Data, cidStr)
 }
 
+func isHexDigitByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isEncodeURIUnescaped(b byte) bool {
+	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case ';', ',', '/', '?', ':', '@', '&', '=', '+', '$', '-', '_', '.', '!', '~', '*', '\'', '(', ')', '#':
+		return true
+	}
+	return false
+}
+
+// encodeURIForParseLink mirrors Real Zalo PC fBUP.getLinkInformation
+// (compact-app-pc.pretty.js:598817, 848466-848472): applies ECMAScript
+// encodeURI semantics without double-encoding valid %XX escape sequences.
+func encodeURIForParseLink(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	// If already validly percent-encoded and contains no raw characters that
+	// require encodeURI escaping, return as-is (matching isURIEncoded(e)).
+	hasValidEscape := false
+	needsEscape := false
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b == '%' {
+			if i+2 < len(trimmed) && isHexDigitByte(trimmed[i+1]) && isHexDigitByte(trimmed[i+2]) {
+				hasValidEscape = true
+				i += 2
+				continue
+			}
+			needsEscape = true
+			continue
+		}
+		if !isEncodeURIUnescaped(b) {
+			needsEscape = true
+		}
+	}
+	if !needsEscape {
+		return trimmed
+	}
+	if hasValidEscape {
+		if decoded, err := url.PathUnescape(trimmed); err == nil && decoded != trimmed {
+			// Preserve existing valid %XX sequences while still encoding raw
+			// non-ASCII / space characters so mixed URLs don't double-encode.
+			var out strings.Builder
+			out.Grow(len(trimmed) + 16)
+			const hexDigits = "0123456789ABCDEF"
+			for i := 0; i < len(trimmed); i++ {
+				b := trimmed[i]
+				if b == '%' && i+2 < len(trimmed) && isHexDigitByte(trimmed[i+1]) && isHexDigitByte(trimmed[i+2]) {
+					out.WriteString(trimmed[i : i+3])
+					i += 2
+					continue
+				}
+				if isEncodeURIUnescaped(b) {
+					out.WriteByte(b)
+				} else {
+					out.WriteByte('%')
+					out.WriteByte(hexDigits[b>>4])
+					out.WriteByte(hexDigits[b&0x0f])
+				}
+			}
+			return out.String()
+		}
+	}
+	var out strings.Builder
+	out.Grow(len(trimmed) + 16)
+	const hexDigits = "0123456789ABCDEF"
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if isEncodeURIUnescaped(b) {
+			out.WriteByte(b)
+		} else {
+			out.WriteByte('%')
+			out.WriteByte(hexDigits[b>>4])
+			out.WriteByte(hexDigits[b&0x0f])
+		}
+	}
+	return out.String()
+}
+
 func (s *MessageService) ParseLink(ctx context.Context, rawURL string) (*model.LinkCard, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
-	if rawURL == "" {
+	encodedURL := encodeURIForParseLink(rawURL)
+	if encodedURL == "" {
 		return nil, errors.New("zalo: link URL is required")
 	}
 	imei, _, _, _ := s.client.http.Identity()
-	payload := requestPayload{"link": rawURL, "version": 1, "imei": imei}
+	payload := requestPayload{"link": encodedURL, "version": 1, "imei": imei}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFile, "/api/message/parselink", 11285, payload, nil)
 	if err != nil {
 		return nil, err
@@ -366,32 +486,94 @@ func (s *MessageService) ParseLink(ctx context.Context, rawURL string) (*model.L
 	if err := json.Unmarshal(data, &card); err != nil {
 		return nil, fmt.Errorf("zalo: decode link card: %w", err)
 	}
+	card.Raw = append(json.RawMessage(nil), data...)
 	return &card, nil
 }
 
-func (s *MessageService) RenewLink(ctx context.Context, rawURL string) (*model.LinkCard, error) {
+// RenewMediaLinkReq configures POST /api/message/renewlink (cmd 12094) matching
+// Real Zalo PC fBUP.renewLink (compact-app-pc.pretty.js:599980-600003) for
+// refreshing expired media CDN URLs.
+type RenewMediaLinkReq struct {
+	ToID            model.ID
+	MsgType         any
+	MsgInfo         map[string]any
+	MsgInfoRaw      string
+	ClientID        string
+	IsGroup         bool
+	IsE2EE          bool
+	IsPhotoOriginal bool
+}
+
+// RenewMediaLink sends Real Zalo PC's exact POST /api/message/renewlink (cmd 12094)
+// request ({toId, msgType, msgInfo, clientId, imei, isGroup}) to refresh expired
+// media CDN links.
+func (s *MessageService) RenewMediaLink(ctx context.Context, req RenewMediaLinkReq) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
-	if rawURL == "" {
-		return nil, errors.New("zalo: link URL is required")
+	if req.ToID.IsEmpty() {
+		return nil, errors.New("zalo: recipient toId is required")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFile, "/api/message/renewlink", 12094, requestPayload{"link": rawURL}, nil)
+	isGroup := req.IsGroup ||
+		strings.HasPrefix(req.ToID.String(), model.GroupIDPrefix) ||
+		(!s.client.SendToMeID().IsEmpty() && req.ToID == s.client.SendToMeID())
+	isGroupInt := 0
+	if isGroup {
+		isGroupInt = 1
+	}
+	msgInfoStr := req.MsgInfoRaw
+	if msgInfoStr == "" {
+		info := make(map[string]any, len(req.MsgInfo)+2)
+		maps.Copy(info, req.MsgInfo)
+		if ori, ok := info["oriUrl"].(string); ok && ori != "" {
+			if _, hasURL := info["url"]; !hasURL {
+				info["url"] = ori
+			}
+		}
+		if _, ok := info["isE2EE"]; !ok {
+			if req.IsE2EE {
+				info["isE2EE"] = 1
+			} else {
+				info["isE2EE"] = 0
+			}
+		}
+		if _, ok := info["isOriginal"]; !ok {
+			if req.IsPhotoOriginal {
+				info["isOriginal"] = 1
+			} else {
+				info["isOriginal"] = 0
+			}
+		}
+		encoded, err := json.Marshal(info)
+		if err != nil {
+			return nil, fmt.Errorf("zalo: encode renew media msgInfo: %w", err)
+		}
+		msgInfoStr = string(encoded)
+	}
+	cidVal, _ := resolveClientID(req.ClientID)
+	payload := requestPayload{
+		"toId":     req.ToID.StripGroupPrefix(),
+		"msgType":  req.MsgType,
+		"msgInfo":  msgInfoStr,
+		"clientId": cidVal,
+		"imei":     identityIMEI(s.client),
+		"isGroup":  isGroupInt,
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFile, "/api/message/renewlink", 12094, payload, nil)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkEnvelope(env, 12094); err != nil {
 		return nil, err
 	}
-	data, err := responseData(env.Data)
-	if err != nil {
-		return nil, err
-	}
-	var card model.LinkCard
-	if err := json.Unmarshal(data, &card); err != nil {
-		return nil, fmt.Errorf("zalo: decode renewed link card: %w", err)
-	}
-	return &card, nil
+	return env.Data, nil
+}
+
+// RenewLink refreshes web link card metadata by delegating to ParseLink
+// (/api/message/parselink, cmd 11285), matching Real Zalo PC. Use
+// RenewMediaLink for refreshing expired media CDN links via /api/message/renewlink (12094).
+func (s *MessageService) RenewLink(ctx context.Context, rawURL string) (*model.LinkCard, error) {
+	return s.ParseLink(ctx, rawURL)
 }
 
 func (s *MessageService) ScanURL(ctx context.Context, rawURL string) (*model.URLSafety, error) {
@@ -454,15 +636,13 @@ func (s *MessageService) SendGIF(ctx context.Context, req SendGIFReq) (*model.Se
 	if req.ToUID.IsEmpty() || req.HDURL == "" {
 		return nil, errors.New("zalo: recipient and GIF URL are required")
 	}
-	tp := req.Type
-	if tp == 0 {
-		tp = 1
-	}
-	cidVal, cidStr := resolveClientID(req.ClientID)
-	payload := requestPayload{
-		"toid": s.resolveTargetUID(req.ToUID), "toId": s.resolveTargetUID(req.ToUID), "clientId": cidVal, "thumb": req.ThumbURL,
-		"href": req.HDURL, "hd": req.HDURL, "small": req.SmallURL, "width": req.Width,
-		"height": req.Height, "msg": "", "src": req.ZSource, "zsource": req.ZSource, "type": tp, "ttl": req.TTL,
+	// The URL variant uses type 0 and a decimal string clientId.
+	// Type 1 belongs to the separate multipart upload flow.
+	_, cidStr := resolveClientID(req.ClientID)
+	payload := map[string]any{
+		"toid":     s.resolveTargetUID(req.ToUID),
+		"clientId": cidStr, "thumb": req.ThumbURL, "href": req.HDURL, "width": req.Width, "height": req.Height,
+		"msg": "", "src": req.ZSource, "type": 0, "ttl": req.TTL,
 	}
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainFile, "/api/message/gif", payload, nil)
 	if err != nil {
@@ -680,9 +860,26 @@ func (s *MessageService) Delete(ctx context.Context, req DeleteMsgReq) (json.Raw
 		return nil, errors.New("zalo: message service is unavailable")
 	}
 	imei, _, _, _ := s.client.http.Identity()
+	target := s.resolveTargetUID(req.ToUID)
+	selfID := s.client.SelfID()
+	onlyMe := 0
+	if req.OnlyMe == 1 {
+		onlyMe = 1
+	}
+	outerCliMsgID := req.ClientID
+	if outerCliMsgID == "" {
+		outerCliMsgID = req.CliMsgID
+	}
+	if outerCliMsgID == "" {
+		outerCliMsgID = strconv.FormatInt(nextClientID(), 10)
+	}
+	msgs := buildDirectDeleteItems(req, model.ID(target), selfID)
 	payload := requestPayload{
-		"toid": s.resolveTargetUID(req.ToUID), "cliMsgId": req.CliMsgID, "msgs": req.MsgID.String(), "msgId": req.MsgID.String(),
-		"onlyMe": req.OnlyMe, "imei": imei,
+		"toid":     target,
+		"cliMsgId": outerCliMsgID,
+		"msgs":     msgs,
+		"onlyMe":   onlyMe,
+		"imei":     imei,
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/delete", 11779, payload, nil)
 	if err != nil {
@@ -692,6 +889,42 @@ func (s *MessageService) Delete(ctx context.Context, req DeleteMsgReq) (json.Raw
 		return nil, err
 	}
 	return env.Data, nil
+}
+
+func buildDirectDeleteItems(req DeleteMsgReq, target model.ID, selfID model.ID) []DeleteMsgItem {
+	normalize := func(item DeleteMsgItem) DeleteMsgItem {
+		if item.OwnerID.IsEmpty() || item.OwnerID == "0" {
+			item.OwnerID = selfID
+		}
+		if item.DestID.IsEmpty() {
+			item.DestID = target
+		}
+		if !item.DestID.IsEmpty() && !selfID.IsEmpty() && !item.OwnerID.IsEmpty() && item.OwnerID != selfID {
+			item.DestID = selfID
+		}
+		return item
+	}
+	if len(req.Msgs) > 0 {
+		out := make([]DeleteMsgItem, len(req.Msgs))
+		for i, item := range req.Msgs {
+			out[i] = normalize(item)
+		}
+		return out
+	}
+	ownerID := req.OwnerID
+	if ownerID.IsEmpty() || ownerID == "0" {
+		ownerID = selfID
+	}
+	destID := req.DestID
+	if destID.IsEmpty() {
+		destID = target
+	}
+	return []DeleteMsgItem{normalize(DeleteMsgItem{
+		CliMsgID:    req.CliMsgID,
+		GlobalMsgID: req.MsgID,
+		OwnerID:     ownerID,
+		DestID:      destID,
+	})}
 }
 
 func (s *MessageService) DeleteConversation(ctx context.Context, toUID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error) {
@@ -735,8 +968,12 @@ func (s *MessageService) MarkDeliveredV2(ctx context.Context, req ReceiptReq) (j
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
+	msgInfos, err := normalizeReceiptMsgInfos(req.MsgInfos)
+	if err != nil {
+		return nil, err
+	}
 	imei, _, _, _ := s.client.http.Identity()
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/deliveredv2", 12117, requestPayload{"msgInfos": req.MsgInfos, "imei": imei}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/deliveredv2", 12117, requestPayload{"msgInfos": msgInfos, "imei": imei}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -760,12 +997,36 @@ func (s *MessageService) MarkSeen(ctx context.Context, req ReceiptReq) (json.Raw
 	return env.Data, nil
 }
 
+func normalizeReceiptMsgInfos(raw any) (any, error) {
+	if raw == nil {
+		return "", nil
+	}
+	switch v := raw.(type) {
+	case string:
+		return v, nil
+	case json.RawMessage:
+		return string(v), nil
+	case []byte:
+		return string(v), nil
+	default:
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		return string(encoded), nil
+	}
+}
+
 func (s *MessageService) MarkSeenV2(ctx context.Context, req ReceiptReq) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
+	msgInfos, err := normalizeReceiptMsgInfos(req.MsgInfos)
+	if err != nil {
+		return nil, err
+	}
 	imei, _, _, _ := s.client.http.Identity()
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/seenv2", 12118, requestPayload{"msgInfos": req.MsgInfos, "imei": imei}, nil)
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/seenv2", 12118, requestPayload{"msgInfos": msgInfos, "imei": imei}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -927,7 +1188,8 @@ func (s *MessageService) KeepAlive(ctx context.Context) error {
 	if s == nil || s.client == nil {
 		return errors.New("zalo: message service is unavailable")
 	}
-	env, err := s.client.http.SessionGet(ctx, endpoints.DomainChat, "/keepalive", nil, nil)
+	payload := map[string]any{"imei": identityIMEI(s.client)}
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainChat, "/keepalive", 11770, payload, nil)
 	if err != nil {
 		return err
 	}

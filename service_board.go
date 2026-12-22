@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/kami2k1/zalo-api/internal/endpoints"
 	"github.com/kami2k1/zalo-api/model"
@@ -32,6 +33,11 @@ type CreatePollReq struct {
 }
 
 func (s *BoardService) List(ctx context.Context, groupID model.ID, boardType int, page int, count int, lastID string) (json.RawMessage, error) {
+	return s.ListPage(ctx, groupID, boardType, page, count, lastID, 0)
+}
+
+// ListPage carries both parts of the PC board cursor across pages.
+func (s *BoardService) ListPage(ctx context.Context, groupID model.ID, boardType, page, count int, lastID string, lastType int) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: board service is unavailable")
 	}
@@ -47,7 +53,7 @@ func (s *BoardService) List(ctx context.Context, groupID model.ID, boardType int
 		"page":       page,
 		"count":      count,
 		"last_id":    lastID,
-		"last_type":  0,
+		"last_type":  lastType,
 		"imei":       identityIMEI(s.client),
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroupBoard, "/api/board/list", 12140, payload, nil)
@@ -523,11 +529,52 @@ func (s *BoardService) VerifyTodo(ctx context.Context, payload map[string]any) (
 	return env.Data, nil
 }
 
+// friendBoardParams follows getEncodedParams in the PC client. Prepare a
+// copy because topic.params and its extra field are nested JSON strings.
+func (s *BoardService) friendBoardParams(payload map[string]any) (map[string]any, error) {
+	imei, _, lang, _ := s.client.http.Identity()
+	if lang == "" {
+		lang = "vi"
+	}
+	req := map[string]any{"version": 0, "lang": lang, "imei": imei}
+	maps.Copy(req, payload)
+	if topic, ok := req["topic"].(map[string]any); ok && topic != nil {
+		topic = maps.Clone(topic)
+		if topic["src"] == nil {
+			topic["src"] = -1
+		}
+		if topic["pinAct"] == nil {
+			topic["pinAct"] = 1
+		}
+		if params, ok := topic["params"].(map[string]any); ok && params != nil {
+			params = maps.Clone(params)
+			if extra, ok := params["extra"].(map[string]any); ok && extra != nil {
+				raw, err := json.Marshal(extra)
+				if err != nil {
+					return nil, err
+				}
+				params["extra"] = string(raw)
+			}
+			raw, err := json.Marshal(params)
+			if err != nil {
+				return nil, err
+			}
+			topic["params"] = string(raw)
+		}
+		req["topic"] = topic
+	}
+	return req, nil
+}
+
 func (s *BoardService) CreateFriendBoard(ctx context.Context, payload map[string]any) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: board service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriendBoard, "/api/friendboard/create", 12067, payload, nil)
+	req, err := s.friendBoardParams(payload)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriendBoard, "/api/friendboard/create", 12067, req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -560,7 +607,11 @@ func (s *BoardService) ReorderFriendBoard(ctx context.Context, payload map[strin
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: board service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriendBoard, "/api/friendboard/reorder", 12068, payload, nil)
+	req, err := s.friendBoardParams(payload)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriendBoard, "/api/friendboard/reorder", 12068, req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -574,7 +625,11 @@ func (s *BoardService) MultiUnpinFriendBoard(ctx context.Context, payload map[st
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: board service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFriendBoard, "/api/friendboard/multi_unpin", 12069, payload, nil)
+	req, err := s.friendBoardParams(payload)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainFriendBoard, "/api/friendboard/multi_unpin", 12069, req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -634,11 +689,37 @@ func (s *PollService) GetDetail(ctx context.Context, pollID int64) (*model.Poll,
 	return decodePoll(env.Data)
 }
 
+// PollNewOption matches the Zalo PC new_options entry for /api/poll/option/add.
+type PollNewOption struct {
+	Content string `json:"content"`
+	Voted   bool   `json:"voted"`
+}
+
 func (s *PollService) AddOption(ctx context.Context, pollID int64, optionText string) (*model.Poll, error) {
+	return s.AddOptions(ctx, pollID, []PollNewOption{{Content: optionText, Voted: true}}, nil)
+}
+
+// AddOptions adds one or more new poll options while preserving existing votes,
+// matching Zalo PC addNewOptionPoll (cmd 12083).
+func (s *PollService) AddOptions(ctx context.Context, pollID int64, options []PollNewOption, votedOptionIDs []int64) (*model.Poll, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: poll service is unavailable")
 	}
-	payload := map[string]any{"poll_id": pollID, "option": optionText}
+	if options == nil {
+		options = []PollNewOption{}
+	}
+	if votedOptionIDs == nil {
+		votedOptionIDs = []int64{}
+	}
+	encodedOptions, err := json.Marshal(options)
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]any{
+		"poll_id":          pollID,
+		"new_options":      string(encodedOptions),
+		"voted_option_ids": votedOptionIDs,
+	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroupPoll, "/api/poll/option/add", 12083, payload, nil)
 	if err != nil {
 		return nil, err

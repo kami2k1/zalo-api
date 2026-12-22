@@ -1,21 +1,28 @@
-﻿# zalo-api (`github.com/kami2k1/zalo-api`)
+# Zalo API
 
-Thư viện **Pure Go (`CGO_ENABLED=0`)** dành cho Zalo PC (`26.10.20`, `type=24`, `zpw_ver=694`, `zpw_type=30`), hỗ trợ đăng nhập QR trên CLI/Web, khôi phục phiên `session.json`, nhận sự kiện thời gian thực qua WebSocket nhị phân với cơ chế đăng ký hàm kiểu Go (`client.Handle.On(...)`), và đầy đủ **22 nhóm dịch vụ** của Zalo PC.
+Thư viện Go cho người phát triển ứng dụng và bot. Dự án desktop dùng thư viện này nằm tại [zalo-go](https://github.com/kami2k1/zalo-go).
+
+> [!WARNING]
+> **Đây là dự án cộng đồng không chính thức, độc lập với Zalo và VNG.** Zalo và VNG không phát hành, tài trợ hay bảo chứng cho dự án này. Giao thức có thể thay đổi, dẫn đến lỗi đăng nhập, thiếu tin hoặc gián đoạn dịch vụ. Hãy bắt đầu bằng dữ liệu mẫu và chỉ thử trực tuyến với tài khoản được phép sử dụng. Không gửi mã QR đăng nhập, cookie, khóa phiên hay nội dung trò chuyện cho người khác.
+
+[Đóng góp](CONTRIBUTING.md) · [Đối chiếu JavaScript của Zalo PC](docs/PC-REFERENCE.md) · [Báo lỗi bảo mật](SECURITY.md) · [MIT](LICENSE)
+
+Thư viện **Pure Go (`CGO_ENABLED=0`)** dành cho Zalo PC (`26.10.20`, `type=24`, `zpw_ver=694`, `zpw_type=30`), hỗ trợ đăng nhập QR trên CLI/Web, khôi phục phiên `session.json`, nhận sự kiện thời gian thực qua WebSocket nhị phân với cơ chế đăng ký hàm kiểu Go (`client.Handle.On(...)`), và **22 nhóm dịch vụ**. Xem [phạm vi hỗ trợ và thay đổi API](./docs/MIGRATION.md).
 
 ## Tính năng nổi bật
 
-- **Pure Go (`CGO_ENABLED=0`)**: Không phụ thuộc CGO, SQLite hay Electron. Build trực tiếp ra 1 file binary duy nhất cho Windows, Linux, macOS.
+- **Pure Go (`CGO_ENABLED=0`)**: Không phụ thuộc CGO, SQLite hay Electron. Build cho Windows, Linux và macOS. Tính năng phát media trong cuộc gọi sử dụng FFmpeg bên ngoài.
 - **Đăng ký sự kiện chuẩn Go (`client.Handle.On(...)`)**: Truyền trực tiếp `func(ctx context.Context, ev event.Message)` hoặc dùng các hàm tiện ích `OnMessage`, `OnGroupMessage`, `OnReaction`, `OnError`... Không dùng kế thừa class kiểu Python OOP.
 - **Đăng nhập QR & Quản lý phiên tự động**:
   - In mã QR Unicode ra terminal (`PrintTerminal: true`), lưu ảnh PNG (`SavePNGPath`), hoặc mở cổng web cục bộ kèm tự động làm mới khi QR hết hạn (`cmd/zalo-login`).
   - Tự động lưu và khôi phục `zpw_sek`, `zpw_enk`, `IMEI`, danh sách domain (`zpw_service_map_v3`) vào `session.json`.
-- **Bao phủ toàn bộ 22 Service của Zalo PC**:
+- **22 nhóm API**
   `Auth`, `Message`, `File`, `Group`, `Friend`, `Profile`, `Conv`, `Board`, `Poll`, `Label`, `Alias`, `QuickMsg`, `AutoReply`, `Catalog`, `Transfer`, `Sticker`, `Cloud`, `Translate`, `Call`, `E2EE`, `Setting`, `Raw`.
 
 ## Cài đặt
 
 ```bash
-go get github.com/kami2k1/zalo-api
+go get github.com/kami2k1/zalo-api@latest
 ```
 
 ## Khởi chạy nhanh (Simple Bot)
@@ -41,9 +48,10 @@ func main() {
 	defer cancel()
 
 	client, err := zalo.NewClient(zalo.Config{
-		SessionFile:    "session.json",
-		AutoAckQueue:   true,
-		HandlerWorkers: 16,
+		SessionFile:     "session.json",
+		AutoAckQueue:    true,
+		SkipOldMessages: true,
+		HandlerWorkers:  16,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -89,20 +97,48 @@ func main() {
 }
 ```
 
-## Công cụ CLI đi kèm
+## Công cụ CLI
 
-- **Đăng nhập QR qua giao diện Web cục bộ**:
-  ```bash
-  go run ./cmd/zalo-login
-  ```
-- **Chạy Bot mẫu**:
-  ```bash
-  go run ./cmd/examples/simple-bot
-  ```
+`go run ./cmd/zalo-login` in địa chỉ trang đăng nhập cục bộ để bạn mở trong trình duyệt. Mặc định chương trình đăng nhập và kết nối WebSocket. Dùng `-listen=false` để bỏ qua kết nối WebSocket. Các kiểm tra đã bật bằng `-smoke`, `-test-self` hoặc `-peer` vẫn chạy trước khi thoát.
+
+| Tùy chọn | Tác dụng |
+|---|---|
+| `-force-qr` | Yêu cầu mã QR mới khi phiên cũ không còn dùng được |
+| `-smoke` | Kiểm tra các API đọc và keepalive |
+| `-test-self` | Chạy kiểm tra, gửi tin đến chính tài khoản, tương tác rồi thử thu hồi |
+| `-peer UID` | Thực hiện thao tác thật với người khác, gồm gửi tin, tệp và cuộc gọi |
+
+`go run ./cmd/zalo-cli -h` liệt kê lệnh dùng trên terminal. Ví dụ sau đọc thông tin tài khoản, liệt kê nhóm và theo dõi mã sự kiện.
+
+```bash
+go run ./cmd/zalo-cli me
+go run ./cmd/zalo-cli groups
+go run ./cmd/zalo-cli listen
+```
+
+## Bot mẫu
+
+- `go run ./cmd/examples/simple-bot` trả lời lệnh chat. Tự nhận cuộc gọi cần `-auto-answer`. Tự kết bạn và gửi lời chào cần `-auto-friend`. Bật `-allow-calls` để cho phép lệnh gọi ra.
+- `go run ./cmd/examples/full-group-bot -group g123456` chỉ trả lời nhóm đã chọn. Thay ID bằng ID nhóm dùng để thử nghiệm. Bot hỗ trợ `!help`, `!ping`, `!id`, `!info` và `!heart`.
+
+## Kiểm tra cục bộ
+
+```bash
+go build ./...
+go vet ./...
+go test -count=1 ./...
+go -C signal test -count=1 ./...
+```
+
+Các bài test sử dụng máy chủ cục bộ và dữ liệu mô phỏng. Module [Signal](./signal/README.md) có `go.mod` riêng. Các phương thức HTTP của `client.E2EE` cần payload đã chuẩn bị. **Bản mã Signal cục bộ không tương thích với bản PC đã đối chiếu** vì nhãn HKDF khác nhau ở cả chat riêng và nhóm. Không gửi bản mã thử nghiệm hoặc đăng ký khóa tạm với tài khoản thật.
 
 ## Tài liệu chi tiết
 
 - [Hướng dẫn viết Bot (`docs/BOT_GUIDE.md`)](./docs/BOT_GUIDE.md)
 - [Tài liệu tham chiếu toàn bộ 22 Service & Event (`docs/API_REFERENCE.md`)](./docs/API_REFERENCE.md)
-- [Kiến trúc & Thiết kế (`PLAN.md`)](./PLAN.md)
+- [Cách đối chiếu hành vi của bản PC](docs/PC-REFERENCE.md)
 - [Gọi Video/Thoại Pure Go (docs/VIDEO_CALL.md)](./docs/VIDEO_CALL.md)
+
+## Giấy phép
+
+Mã do dự án phát triển sử dụng [MIT](LICENSE). Các thư viện bên thứ ba giữ giấy phép riêng. Module [signal](signal/README.md) dùng phụ thuộc GPL-3.0 và tách biệt với module gốc. Video ví dụ không đi kèm. Hãy dùng tệp bạn có quyền sử dụng.

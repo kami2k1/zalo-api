@@ -1,10 +1,12 @@
 package zalo
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kami2k1/zalo-api/internal/crypto"
+	"github.com/kami2k1/zalo-api/internal/httpclient"
 	"github.com/kami2k1/zalo-api/model"
 )
 
@@ -64,7 +67,7 @@ func TestLoginQRRunsWithHTTPFixtures(t *testing.T) {
 	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/login/getServerInfo":
-			_, _ = w.Write([]byte(`{"error_code":0,"data":{"zpw_ver":694,"zpw_type":30,"zpw_ws":["wss://socket.example/ws"],"zpw_service_map_v3":{"chat":["https://chat.example"]}}}`))
+			_, _ = w.Write([]byte(`{"error_code":0,"data":{"zpw_ver":694,"zpw_type":24,"zpw_ws":["wss://socket.example/ws"],"zpw_service_map_v3":{"chat":["https://chat.example"]}}}`))
 		case "/api/login/reqqr":
 			requestedQR = true
 			if r.URL.Query().Get("zcid") == "" || r.URL.Query().Get("params") == "" {
@@ -144,7 +147,7 @@ func TestLoginQRMultiLayerRenewUpdatesConfirmURL(t *testing.T) {
 	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/login/getServerInfo":
-			_, _ = w.Write([]byte(`{"error_code":0,"data":{"zpw_ver":694,"zpw_type":30,"zpw_ws":["wss://socket.example/ws"],"zpw_service_map_v3":{"chat":["https://chat.example"]}}}`))
+			_, _ = w.Write([]byte(`{"error_code":0,"data":{"zpw_ver":694,"zpw_type":24,"zpw_ws":["wss://socket.example/ws"],"zpw_service_map_v3":{"chat":["https://chat.example"]}}}`))
 		case "/api/login/reqqr":
 			writeEncryptedPreAuthJSON(t, w, r, map[string]any{
 				"qr_cnt":         "qr-content-1",
@@ -194,10 +197,23 @@ func TestLoginQRMultiLayerRenewUpdatesConfirmURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer client.Close()
 	var states []QRState
-	err = client.Auth.LoginQR(context.Background(), LoginQROptions{OnState: func(state QRState) { states = append(states, state) }})
+	var images [][]byte
+	err = client.Auth.LoginQR(context.Background(), LoginQROptions{
+		OnState:   func(state QRState) { states = append(states, state) },
+		OnQRImage: func(b []byte) { images = append(images, b) },
+	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(images) != 2 || bytes.Equal(images[0], images[1]) {
+		t.Fatal("QR renewal did not supply a fresh image")
+	}
+	for _, data := range images {
+		if _, err := png.Decode(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	want := []QRState{QRStateRequesting, QRStateWaitingScan, QRStateWaitingScan, QRStateWaitingConfirm, QRStateAuthenticated}
 	if len(states) != len(want) {
@@ -206,6 +222,220 @@ func TestLoginQRMultiLayerRenewUpdatesConfirmURL(t *testing.T) {
 	for i := range want {
 		if states[i] != want[i] {
 			t.Fatalf("states = %#v, want %#v", states, want)
+		}
+	}
+}
+
+func TestQRCallbackWithoutFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	client, err := NewClient(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var image []byte
+	opts := LoginQROptions{OnQRImage: func(data []byte) { image = data }}
+	if err := client.Auth.presentQR(qrLoginData{QRCount: "fixture"}, opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(image) == 0 {
+		t.Fatal("missing image")
+	}
+	encoded := "data:image/png;base64," + base64.StdEncoding.EncodeToString(image)
+	image = nil
+	if err := client.Auth.presentQR(qrLoginData{Base64QR: encoded}, opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := png.Decode(bytes.NewReader(image)); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("unexpected QR files, count=%d err=%v", len(files), err)
+	}
+}
+
+func TestRefreshSessionRenewsDecryptKeyAndHealsSessionFile(t *testing.T) {
+	oldKey := base64.StdEncoding.EncodeToString([]byte("oldkey0123456789"))
+	newKey := base64.StdEncoding.EncodeToString([]byte("newkey0123456789"))
+	longExpiry := time.Date(2094, 12, 15, 8, 16, 16, 0, time.UTC)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login/getServerInfo":
+			_, _ = w.Write([]byte(`{"error_code":0,"data":{"zpw_ver":694,"zpw_type":24,"zpw_ws":["wss://ws-info.example/ws"]}}`))
+		case "/api/login/getLoginInfo":
+			writeEncryptedPreAuthJSON(t, w, r, map[string]any{
+				"uid":        "1234567890123456789",
+				"send2me_id": "999888777",
+				"zpw_enk":    newKey,
+				"config": map[string]any{
+					"zpw_ws": []string{"wss://ws-refreshed.example/ws"},
+				},
+			})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	sessionPath := filepath.Join(t.TempDir(), "session.json")
+	if err := writeSessionSnapshot(sessionPath, SessionSnapshot{
+		SelfID:     model.ID("1234567890123456789"),
+		DecryptKey: oldKey,
+		Cookies: []httpclient.StoredCookie{
+			{Name: "zpw_sek", Value: "tok-2094", Domain: ".zaloapp.com", Path: "/", URL: "https://zaloapp.com", Expires: time.Now().Add(-24 * time.Hour), Secure: true, HttpOnly: true},
+			{Name: "zpw_sek", Value: "tok-2094", Domain: "zalo.me", Path: "/", URL: "https://qr.id.zalo.me", Expires: longExpiry, Secure: true, HttpOnly: true},
+		},
+	}); err != nil {
+		t.Fatalf("writeSessionSnapshot: %v", err)
+	}
+
+	client, err := NewClient(Config{
+		SessionFile: sessionPath,
+		AuthDomain:  server.URL,
+		HTTPClient:  server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	if err := client.Auth.RefreshSession(context.Background()); err != nil {
+		t.Fatalf("RefreshSession: %v", err)
+	}
+
+	snap := client.Session()
+	if snap.DecryptKey != newKey {
+		t.Fatalf("DecryptKey = %q, want %q", snap.DecryptKey, newKey)
+	}
+	if snap.Send2MeID != model.ID("999888777") {
+		t.Fatalf("Send2MeID = %q, want 999888777", snap.Send2MeID)
+	}
+	if len(snap.WSEndpoints) == 0 || snap.WSEndpoints[0] != "wss://ws-refreshed.example/ws" {
+		t.Fatalf("unexpected WSEndpoints: %v", snap.WSEndpoints)
+	}
+	healedAppCookie := false
+	for _, c := range snap.Cookies {
+		if c.Name == "zpw_sek" && c.Domain == ".zaloapp.com" && c.Expires.After(time.Now().Add(365*24*time.Hour)) {
+			healedAppCookie = true
+		}
+	}
+	if !healedAppCookie {
+		t.Fatalf("expected .zaloapp.com cookie healed with long expiry, got %#v", snap.Cookies)
+	}
+
+	reloaded, err := NewClient(Config{SessionFile: sessionPath})
+	if err != nil {
+		t.Fatalf("reload NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = reloaded.Close() })
+	if reloaded.Session().DecryptKey != newKey {
+		t.Fatalf("persisted DecryptKey = %q, want %q", reloaded.Session().DecryptKey, newKey)
+	}
+	if reloaded.jar.ZPWSek() != "tok-2094" {
+		t.Fatalf("persisted zpw_sek = %q, want tok-2094", reloaded.jar.ZPWSek())
+	}
+}
+
+func TestRefreshSessionTemporaryFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		want error
+	}{
+		{"cancelled", "", context.Canceled},
+		{"server config unavailable", "/api/login/getServerInfo", nil},
+		{"login info unavailable", "/api/login/getLoginInfo", nil},
+		{"rate limited", "/api/login/getLoginInfo", ErrRateLimited},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tc.path {
+					if tc.want == ErrRateLimited {
+						_, _ = w.Write([]byte(`{"error_code":18012}`))
+					} else {
+						http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+					}
+					return
+				}
+				if tc.path == "/api/login/getLoginInfo" && r.URL.Path == "/api/login/getServerInfo" {
+					_, _ = w.Write([]byte(`{"error_code":0,"data":{}}`))
+					return
+				}
+				t.Errorf("unexpected request %s", r.URL.Path)
+				http.NotFound(w, r)
+			}))
+			defer server.Close()
+			c := newServiceTestClient(t, server.URL)
+			defer c.Close()
+			listener, stop := context.WithCancel(t.Context())
+			defer stop()
+			c.socketCancel = stop
+			c.config.OnSessionChange = func(SessionSnapshot) { t.Error("persisted a failed refresh") }
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.want == context.Canceled {
+				cancel()
+			}
+			err := c.Auth.LoginQR(ctx, LoginQROptions{OnState: func(s QRState) { t.Errorf("unexpected QR state %s", s) }})
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			} else {
+				var status *httpclient.HTTPError
+				if !errors.As(err, &status) || status.StatusCode != http.StatusServiceUnavailable || status.Path != tc.path {
+					t.Fatalf("expected HTTP 503 from %s, got %v", tc.path, err)
+				}
+			}
+			if !c.isAuthenticated() || c.jar.ZPWSek() != "fixture-session" || c.http.DecryptKey() != serviceTestSessionKey || listener.Err() != nil {
+				t.Fatal("temporary failure invalidated the active session")
+			}
+		})
+	}
+}
+
+func TestLoginSessionValidatesBeforeReplacingDeviceState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	client, err := NewClient(Config{SessionFile: path, DeviceName: "test-device", Language: "vi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	initial := client.Session()
+	snapshot := SessionSnapshot{
+		SelfID:     "123",
+		DecryptKey: serviceTestSessionKey,
+		Cookies:    []httpclient.StoredCookie{{Name: "zpw_sek", Value: "original", Domain: ".zaloapp.com", Path: "/"}},
+	}
+	if err := client.Auth.LoginSession(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	invalid := snapshot
+	invalid.Version = sessionSnapshotVersion + 1
+	if err := client.Auth.LoginSession(t.Context(), invalid); !errors.Is(err, ErrUnsupportedSessionVersion) {
+		t.Fatalf("unexpected version error %v", err)
+	}
+	invalid = snapshot
+	invalid.Cookies = []httpclient.StoredCookie{{Name: "zpw_sek", Value: "stale", Domain: ".zaloapp.com", Path: "/", Expires: time.Now().Add(-time.Hour)}}
+	if err := client.Auth.LoginSession(t.Context(), invalid); !errors.Is(err, ErrNotAuthenticated) {
+		t.Fatalf("unexpected expired-cookie error %v", err)
+	}
+	restored, err := NewClient(Config{SessionFile: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	for _, c := range []*Client{client, restored} {
+		session := c.Session()
+		if !c.isAuthenticated() || c.jar.ZPWSek() != "original" || c.SelfID() != snapshot.SelfID {
+			t.Fatal("bad import replaced the previous login")
+		}
+		if session.IMEI != initial.IMEI || session.ComputerName != initial.ComputerName || session.Language != initial.Language || session.FirstLaunchTime != initial.FirstLaunchTime {
+			t.Fatal("partial import lost original device identity")
 		}
 	}
 }
@@ -367,4 +597,59 @@ func mustJSON(value any) string {
 		panic(err)
 	}
 	return string(data)
+}
+
+func TestGetLoginInfoPopulatesUINFromDKey(t *testing.T) {
+	// Live Zalo PC getLoginInfo returns `dkey` (and omits top-level `UIN`);
+	// Real Zalo PC maps `UIN: e.data.data.dkey` (compact-app-pc.pretty.js:19623306).
+	key := base64.StdEncoding.EncodeToString([]byte("dkey0123456789ab"))
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login/getServerInfo":
+			_, _ = w.Write([]byte(`{"error_code":0,"data":{"zpw_ver":694,"zpw_type":24}}`))
+		case "/api/login/getLoginInfo":
+			writeEncryptedPreAuthJSON(t, w, r, map[string]any{
+				"uid":        "85577000111222333",
+				"dkey":       "407430987",
+				"send2me_id": "999888777",
+				"zpw_enk":    key,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	sessionPath := filepath.Join(t.TempDir(), "session.json")
+	if err := writeSessionSnapshot(sessionPath, SessionSnapshot{
+		SelfID:     model.ID("85577000111222333"),
+		DecryptKey: key,
+		Cookies: []httpclient.StoredCookie{
+			{Name: "zpw_sek", Value: "tok-dkey", Domain: ".zaloapp.com", Path: "/", URL: "https://zaloapp.com", Expires: time.Now().Add(24 * time.Hour), Secure: true, HttpOnly: true},
+		},
+	}); err != nil {
+		t.Fatalf("writeSessionSnapshot: %v", err)
+	}
+
+	c, err := NewClient(Config{SessionFile: sessionPath, AuthDomain: server.URL, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	if err := c.Auth.RefreshSession(t.Context()); err != nil {
+		t.Fatalf("RefreshSession: %v", err)
+	}
+	if got := c.UIN(); got != model.ID("407430987") {
+		t.Fatalf("c.UIN() = %q, want %q (from getLoginInfo.dkey)", got, "407430987")
+	}
+
+	reloaded, err := NewClient(Config{SessionFile: sessionPath})
+	if err != nil {
+		t.Fatalf("reload NewClient: %v", err)
+	}
+	defer reloaded.Close()
+	if got := reloaded.UIN(); got != model.ID("407430987") {
+		t.Fatalf("reloaded c.UIN() = %q, want %q", got, "407430987")
+	}
 }

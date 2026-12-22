@@ -75,9 +75,10 @@ func AESCBCDecryptZeroIV(key, ciphertext []byte) ([]byte, error) {
 	return PKCS7Unpad(out, aes.BlockSize)
 }
 
+var jsURIEscapes = strings.NewReplacer("+", "%20", "%21", "!", "%27", "'", "%28", "(", "%29", ")", "%2A", "*")
+
 func EncodeURIComponent(s string) string {
-	escaped := url.QueryEscape(s)
-	return strings.ReplaceAll(escaped, "+", "%20")
+	return jsURIEscapes.Replace(url.QueryEscape(s))
 }
 
 func DecodeURIComponent(s string) string {
