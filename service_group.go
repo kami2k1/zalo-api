@@ -66,6 +66,7 @@ type GroupLinkReq struct {
 	Source      string
 	Thumbnail   string
 	Media       any
+	Type        int
 	MentionInfo string
 	TTL         int64
 	ClientID    string
@@ -96,12 +97,15 @@ type GroupGIFReq struct {
 }
 
 type GroupContactReq struct {
-	GroupID    model.ID
-	ContactUID model.ID
-	Phone      string
-	QRCodeURL  string
-	TTL        int64
-	ClientID   string
+	GroupID     model.ID
+	ContactUID  model.ID
+	Phone       string
+	QRCodeURL   string
+	IsOA        bool
+	OAShortLink string
+	Visibility  int
+	TTL         int64
+	ClientID    string
 }
 
 type GroupForwardReq struct {
@@ -444,7 +448,7 @@ func (s *GroupService) SendLink(ctx context.Context, req GroupLinkReq) (*model.S
 	payload := map[string]any{
 		"msg": msgText, "href": req.URL, "src": req.Source, "title": title,
 		"desc": req.Description, "language": language, "thumb": req.Thumbnail,
-		"type": 0, "media": media, "grid": req.GroupID.StripGroupPrefix(),
+		"type": req.Type, "media": media, "grid": req.GroupID.StripGroupPrefix(),
 		"imei": imei, "mentionInfo": req.MentionInfo, "clientId": cidVal, "ttl": req.TTL,
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/sendlink", 11193, payload, nil)
@@ -528,8 +532,13 @@ func (s *GroupService) SendContact(ctx context.Context, req GroupContactReq) (*m
 	}
 	cidVal, cidStr := resolveClientID(req.ClientID)
 	payload := map[string]any{
-		"grid": req.GroupID.StripGroupPrefix(), "contactId": req.ContactUID.String(), "vCard": req.ContactUID.String(),
-		"clientId": cidVal, "ttl": req.TTL, "phone": req.Phone, "qrCodeUrl": req.QRCodeURL,
+		"grid": req.GroupID.StripGroupPrefix(), "contactId": req.ContactUID.String(),
+		"clientId": cidVal, "ttl": req.TTL, "qrCodeUrl": req.QRCodeURL,
+	}
+	if req.IsOA || req.OAShortLink != "" {
+		payload["oaShortLink"], payload["visibility"] = req.OAShortLink, req.Visibility
+	} else {
+		payload["phone"], payload["vCard"] = req.Phone, req.ContactUID.String()
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/contact", 11827, payload, nil)
 	if err != nil {
@@ -575,6 +584,9 @@ func (s *GroupService) Forward(ctx context.Context, req GroupForwardReq) (json.R
 		"clientId":   cidVal,
 		"ttl":        req.TTL,
 		"zsource":    -1,
+	}
+	if req.MsgType == 6 {
+		delete(payload, "zsource")
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFile, "/api/group/forward", 11818, payload, nil)
 	if err != nil {
@@ -781,7 +793,11 @@ func (s *GroupService) MarkDelivered(ctx context.Context, req ReceiptReq) (json.
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/delivered", 11166, map[string]any{"msgInfos": req.MsgInfos}, nil)
+	payload, err := legacyReceiptPayload(req, true, false)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/delivered", 11166, payload, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -814,7 +830,11 @@ func (s *GroupService) MarkSeen(ctx context.Context, req ReceiptReq) (json.RawMe
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/seen", 11167, map[string]any{"msgInfos": req.MsgInfos}, nil)
+	payload, err := legacyReceiptPayload(req, true, true)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/seen", 11167, payload, nil)
 	if err != nil {
 		return nil, err
 	}

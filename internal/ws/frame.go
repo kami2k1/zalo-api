@@ -41,6 +41,7 @@ const (
 	CmdAckOneOne               uint16 = 557
 	CmdAckGroup                uint16 = 558
 	CmdGetMessage              uint16 = 570
+	CmdGetLastDeliverSeen      uint16 = 577
 	CmdSyncMessageRequest      uint16 = 590
 	CmdSyncMessageAckDelete    uint16 = 591
 	CmdSyncMessageMobileWakeUp uint16 = 592

@@ -5,6 +5,27 @@ import (
 	"testing"
 )
 
+func TestMessageCountUnreadOptionalMetadata(t *testing.T) {
+	var m Message
+	for _, tc := range []struct {
+		ext  string
+		skip bool
+	}{
+		{`{"countUnread":0}`, true},
+		{`"{\"countUnread\":\"0\"}"`, true},
+		{`{"countUnread":false}`, true},
+		{`{"countUnread":1}`, false},
+		{`{"countUnread":null}`, false},
+		{`"malformed"`, false},
+		{`null`, false},
+		{`{}`, false},
+	} {
+		if err := json.Unmarshal([]byte(`{"msgId":"91","paramsExt":`+tc.ext+`}`), &m); err != nil || m.SkipUnread != tc.skip {
+			t.Fatalf("paramsExt %s: skip=%t err=%v", tc.ext, m.SkipUnread, err)
+		}
+	}
+}
+
 func TestMessageWireUnmarshalPopulatesDecodedFields(t *testing.T) {
 	var got Message
 	raw := []byte(`{"msgId":1234567890123456789,"cliMsgId":"c1","msgType":"webchat","uidFrom":"42","idTo":"99","ts":"1700000000123","content":"hello","quote":{"ownerId":"42","cliMsgId":"q1","globalMsgId":"987654321012345678","cliMsgType":7,"ts":1699999999000,"msg":"quoted","attach":"{\"href\":\"x\"}"}}`)

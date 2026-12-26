@@ -256,6 +256,7 @@ type Message struct {
 	TTL         int64           `json:"ttl,omitempty"`
 	IsGroup     bool            `json:"-"`
 	IsE2EE      bool            `json:"-"`
+	SkipUnread  bool            `json:"-"` // paramsExt.countUnread explicitly set to zero
 	Raw         json.RawMessage `json:"-"`
 }
 

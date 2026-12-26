@@ -272,6 +272,7 @@ func (c *Client) handlePushFrame(frame ws.Frame, payload []byte) {
 	}
 	isGroup := isGroupQueueCmd(frame.Cmd)
 	isE2EE := isE2EEQueueCmd(frame.Cmd)
+	offline := isOfflinePullCmd(frame.Cmd)
 	messages := append([]json.RawMessage(nil), batch.Msgs...)
 	messages = append(messages, batch.AllMsgs...)
 	groupStart := len(messages)
@@ -326,9 +327,9 @@ func (c *Client) handlePushFrame(frame ws.Frame, payload []byte) {
 		}
 		if msg.IsGroup {
 			groupID := msg.IDTo.WithGroupPrefix()
-			_ = c.Handle.Dispatch(c.currentEventContext(), event.GroupMessage{Message: msg, GroupID: groupID, IsSelf: isSelf})
+			_ = c.Handle.Dispatch(c.currentEventContext(), event.GroupMessage{Message: msg, GroupID: groupID, IsSelf: isSelf, Offline: offline})
 		} else {
-			_ = c.Handle.Dispatch(c.currentEventContext(), event.Message{Message: msg, IsSelf: isSelf})
+			_ = c.Handle.Dispatch(c.currentEventContext(), event.Message{Message: msg, IsSelf: isSelf, Offline: offline})
 		}
 	}
 	for _, raw := range batch.Seens {
@@ -520,6 +521,36 @@ func firstNonSelfID(ids []model.ID, selfID model.ID) model.ID {
 }
 
 func (c *Client) dispatchReadEvent(raw json.RawMessage, group bool, seen bool) {
+	r, ok := DecodeMessageReceipt(raw, c.SelfID(), group, seen)
+	if !ok {
+		return
+	}
+	if r.Seen {
+		_ = c.Handle.Dispatch(c.currentEventContext(), event.Seen{
+			MsgID: r.MsgID, CliMsgID: r.CliMsgID, ConvID: r.ConvID, IsGroup: r.IsGroup,
+			SeenUIDs: r.UIDs, Timestamp: r.Timestamp, Raw: append(json.RawMessage(nil), raw...),
+		})
+		return
+	}
+	_ = c.Handle.Dispatch(c.currentEventContext(), event.Delivered{
+		MsgID: r.MsgID, CliMsgID: r.CliMsgID, ConvID: r.ConvID, IsGroup: r.IsGroup,
+		DeliveredUIDs: r.UIDs, Timestamp: r.Timestamp, Raw: append(json.RawMessage(nil), raw...),
+	})
+}
+
+// MessageReceipt describes the remote party's delivery or read status for an
+// outgoing message. Only clearUnreads updates our own unread count.
+type MessageReceipt struct {
+	MsgID, ConvID model.ID
+	CliMsgID      string
+	IsGroup, Seen bool
+	UIDs          []model.ID
+	Timestamp     int64
+}
+
+// DecodeMessageReceipt normalizes a seens, delivereds or groupSeens item
+// from a preload response or a live frame, without dispatching any events.
+func DecodeMessageReceipt(raw json.RawMessage, selfID model.ID, group, seen bool) (MessageReceipt, bool) {
 	var item struct {
 		MsgID         model.ID        `json:"msgId"`
 		GlobalMsgID   model.ID        `json:"globalMsgId"`
@@ -538,33 +569,41 @@ func (c *Client) dispatchReadEvent(raw json.RawMessage, group bool, seen bool) {
 		DeliveredUIDs []model.ID      `json:"deliveredUids"`
 	}
 	if err := json.Unmarshal(raw, &item); err != nil {
-		return
+		return MessageReceipt{}, false
 	}
 	msgID := item.MsgID
-	if msgID.IsEmpty() {
+	if msgID.IsEmpty() || msgID == "0" {
 		msgID = item.GlobalMsgID
 	}
-	if msgID.IsEmpty() {
+	if msgID.IsEmpty() || msgID == "0" {
 		msgID = item.RealMsgID
 	}
-	isGroup := group || parseWireBoolJSON(item.IsGroup) || !item.GroupID.IsEmpty() || strings.HasPrefix(item.ConvID.String(), "g")
+	hasGroupID := !item.GroupID.IsEmpty() && item.GroupID != "0"
+	isGroup := group || parseWireBoolJSON(item.IsGroup) || hasGroupID || strings.HasPrefix(item.ConvID.String(), "g")
 	isSeen := seen || parseWireBoolJSON(item.SeenFlag) || len(item.UIDs) > 0
-	selfID := c.SelfID()
 
 	// Filter 1-on-1 self-echo deliveries (compact-app-pc.pretty.js:605704).
 	if !isGroup && !isSeen && !selfID.IsEmpty() && len(item.DeliveredUIDs) == 1 && item.DeliveredUIDs[0] == selfID {
-		return
+		return MessageReceipt{}, false
 	}
 
 	convID := item.ConvID
-	if convID.IsEmpty() {
+	if (convID.IsEmpty() || convID == "0") && hasGroupID {
 		convID = item.GroupID
 	}
-	if convID.IsEmpty() {
+	if convID.IsEmpty() || convID == "0" {
 		convID = item.ThreadID
 	}
-	if convID.IsEmpty() {
+	if convID.IsEmpty() || convID == "0" {
 		convID = item.IDTo
+	}
+	if convID == "0" {
+		convID = ""
+	}
+	// A member's UID is not a group ID. A malformed group receipt cannot
+	// be attributed to a conversation by looking at its list of readers.
+	if isGroup && convID.IsEmpty() {
+		return MessageReceipt{}, false
 	}
 	if convID.IsEmpty() {
 		convID = firstNonSelfID(item.UIDs, selfID)
@@ -589,7 +628,10 @@ func (c *Client) dispatchReadEvent(raw json.RawMessage, group bool, seen bool) {
 	if ts == 0 {
 		ts = parseWireInt64(item.TS)
 	}
-	cliID := item.CliMsgID.String()
+	if convID.IsEmpty() || convID == "0" || ((msgID.IsEmpty() || msgID == "0") && (item.CliMsgID.IsEmpty() || item.CliMsgID == "0") && ts <= 0) {
+		return MessageReceipt{}, false
+	}
+	r := MessageReceipt{MsgID: msgID, CliMsgID: item.CliMsgID.String(), ConvID: convID, IsGroup: isGroup, Seen: isSeen, Timestamp: ts, UIDs: item.DeliveredUIDs}
 	if isSeen {
 		seenUIDs := item.UIDs
 		if len(seenUIDs) == 0 && len(item.DeliveredUIDs) > 0 {
@@ -598,26 +640,9 @@ func (c *Client) dispatchReadEvent(raw json.RawMessage, group bool, seen bool) {
 		if len(seenUIDs) == 0 && !isGroup && !convID.IsEmpty() {
 			seenUIDs = []model.ID{convID}
 		}
-		_ = c.Handle.Dispatch(c.currentEventContext(), event.Seen{
-			MsgID:     msgID,
-			CliMsgID:  cliID,
-			ConvID:    convID,
-			IsGroup:   isGroup,
-			SeenUIDs:  seenUIDs,
-			Timestamp: ts,
-			Raw:       append(json.RawMessage(nil), raw...),
-		})
-		return
+		r.UIDs = seenUIDs
 	}
-	_ = c.Handle.Dispatch(c.currentEventContext(), event.Delivered{
-		MsgID:         msgID,
-		CliMsgID:      cliID,
-		ConvID:        convID,
-		IsGroup:       isGroup,
-		DeliveredUIDs: item.DeliveredUIDs,
-		Timestamp:     ts,
-		Raw:           append(json.RawMessage(nil), raw...),
-	})
+	return r, true
 }
 
 func (c *Client) handleStatusFrame(frame ws.Frame, payload []byte) {

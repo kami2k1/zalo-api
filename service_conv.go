@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kami2k1/zalo-api/internal/endpoints"
+	"github.com/kami2k1/zalo-api/internal/ws"
 	"github.com/kami2k1/zalo-api/model"
 )
 
@@ -46,7 +47,7 @@ func (s *ConvService) GetLastMsgs(ctx context.Context, threadIDLastMsgID any) (j
 	if err := checkEnvelope(env, 10053); err != nil {
 		return nil, err
 	}
-	return env.Data, nil
+	return preloadResponse(env.Data, 10053)
 }
 
 func (s *ConvService) GetLastSeen(ctx context.Context, threadIDs any) (json.RawMessage, error) {
@@ -56,6 +57,23 @@ func (s *ConvService) GetLastSeen(ctx context.Context, threadIDs any) (json.RawM
 	encoded, err := jsonString(threadIDs)
 	if err != nil {
 		return nil, err
+	}
+	// Zalo PC uses GET_LAST_DELIVER_SEEN (577/0) while the socket is
+	// connected. HTTP is also needed before AUTHEN and during reconnects.
+	var ids struct {
+		Group  []string `json:"group"`
+		OneOne []string `json:"oneone"`
+	}
+	if json.Unmarshal([]byte(encoded), &ids) == nil && ids.Group != nil && ids.OneOne != nil {
+		raw, err := s.client.requestSocket(ctx, ws.CmdGetLastDeliverSeen, map[string]any{
+			"group": ids.Group, "oneone": ids.OneOne,
+		}, 3*time.Second)
+		if err == nil {
+			return preloadResponse(raw, int(ws.CmdGetLastDeliverSeen))
+		}
+		if ctx.Err() != nil || (!errors.Is(err, ErrSocketClosed) && !errors.Is(err, context.DeadlineExceeded)) {
+			return nil, err
+		}
 	}
 	payload := map[string]any{
 		"param": encoded,
@@ -67,7 +85,28 @@ func (s *ConvService) GetLastSeen(ctx context.Context, threadIDs any) (json.RawM
 	if err := checkEnvelope(env, 12009); err != nil {
 		return nil, err
 	}
-	return env.Data, nil
+	return preloadResponse(env.Data, 12009)
+}
+
+// The HTTP result can contain a second, stringified response. Check its
+// status before exposing previews or read watermarks. An inner failure is
+// not an empty, successful inbox.
+func preloadResponse(raw json.RawMessage, cmd int) (json.RawMessage, error) {
+	for range 4 {
+		data := replyObject(raw)
+		var result socketReply
+		if len(data) == 0 || json.Unmarshal(data, &result) != nil {
+			return nil, errors.New("zalo: invalid preload response")
+		}
+		if code := result.code(); code != 0 {
+			return nil, &APIError{ServiceCode: cmd, ErrorCode: code, Message: result.ErrorMessage, Data: result.Data}
+		}
+		if len(result.Data) == 0 {
+			return data, nil
+		}
+		raw = result.Data
+	}
+	return nil, errors.New("zalo: too many nested preload responses")
 }
 
 func (s *ConvService) GetUnreadMarks(ctx context.Context) (json.RawMessage, error) {

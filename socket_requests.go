@@ -126,6 +126,12 @@ func parseSocketReply(cmd uint16, payload []byte) (socketRequest, socketResult, 
 				}
 			}
 		}
+		// Sync's request, disposal and wake-up replies may carry a nested
+		// status below reqId. A successful outer delivery alone must not
+		// start a confirmation wait or mark a rejected disposal complete.
+		if code == 0 && (cmd == ws.CmdSyncMessageRequest || cmd == ws.CmdSyncMessageAckDelete || cmd == ws.CmdSyncMessageMobileWakeUp) {
+			code, message = syncReplyStatus(result.data)
+		}
 		if code != 0 {
 			result.err = &APIError{ServiceCode: int(cmd), ErrorCode: code, Message: message, Data: result.data}
 		}
@@ -143,6 +149,27 @@ func parseSocketReply(cmd uint16, payload []byte) (socketRequest, socketResult, 
 		return key, result, true
 	}
 	return socketRequest{}, socketResult{}, false
+}
+
+func syncReplyStatus(raw json.RawMessage) (int, string) {
+	for range 4 {
+		var status struct {
+			socketReply
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(replyObject(raw), &status) != nil {
+			break
+		}
+		if code := status.code(); code != 0 {
+			return code, status.ErrorMessage
+		}
+		if status.Code != 0 {
+			return status.Code, status.Message
+		}
+		raw = status.Data
+	}
+	return 0, ""
 }
 
 func isSignalRequest(cmd uint16) bool {

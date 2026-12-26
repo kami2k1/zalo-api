@@ -10,12 +10,16 @@ import (
 type Message struct {
 	model.Message
 	IsSelf bool
+	// Offline is assigned from the receiving socket frame before dispatch.
+	// Other workers may already be processing a later live push.
+	Offline bool `json:"-"`
 }
 
 type GroupMessage struct {
 	model.Message
 	GroupID model.ID
 	IsSelf  bool
+	Offline bool `json:"-"`
 }
 
 type Undo struct {

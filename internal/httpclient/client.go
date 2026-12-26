@@ -395,6 +395,13 @@ func (c *Client) GetRawURL(ctx context.Context, rawURL string, timeout time.Dura
 // cookie jar and headers, reading at most maxBytes bytes (default 256 MiB when
 // maxBytes <= 0). Non-2xx responses return *HTTPError.
 func (c *Client) DownloadRaw(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+	return c.DownloadRawProgress(ctx, rawURL, maxBytes, timeout, nil)
+}
+
+// DownloadRawProgress counts decoded bytes as they arrive. A compressed
+// response's Content-Length describes the wire representation, so the caller
+// must treat its decoded length as unknown.
+func (c *Client) DownloadRawProgress(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration, progress func(int64, int64)) ([]byte, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
 		return nil, fmt.Errorf("httpclient: invalid download URL %q", rawURL)
@@ -406,12 +413,50 @@ func (c *Client) DownloadRaw(ctx context.Context, rawURL string, maxBytes int64,
 		timeout = 5 * time.Minute
 	}
 	if c.tlsHC != nil {
-		return c.downloadRawTLS(ctx, parsed.String(), maxBytes, timeout)
+		return c.downloadRawTLS(ctx, parsed.String(), maxBytes, timeout, progress)
 	}
-	return c.downloadRawStd(ctx, parsed.String(), maxBytes, timeout)
+	return c.downloadRawStd(ctx, parsed.String(), maxBytes, timeout, progress)
 }
 
-func (c *Client) downloadRawTLS(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+type downloadProgressReader struct {
+	io.Reader
+	read, total int64
+	progress    func(int64, int64)
+}
+
+func (r *downloadProgressReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.read += int64(n)
+		r.progress(r.read, r.total)
+	}
+	return n, err
+}
+
+func readDownload(body io.Reader, path string, limit, length int64, encoding string, progress func(int64, int64)) ([]byte, error) {
+	if length <= 0 || (encoding != "" && !strings.EqualFold(encoding, "identity")) {
+		length = 0
+	}
+	tooLarge := func() error {
+		return fmt.Errorf("httpclient: download from %s exceeded max size %d bytes", path, limit)
+	}
+	if length > limit {
+		return nil, tooLarge()
+	}
+	if progress != nil {
+		body = &downloadProgressReader{Reader: body, total: length, progress: progress}
+	}
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, tooLarge()
+	}
+	return data, nil
+}
+
+func (c *Client) downloadRawTLS(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration, progress func(int64, int64)) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := fhttp.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
@@ -435,21 +480,15 @@ func (c *Client) downloadRawTLS(ctx context.Context, rawURL string, maxBytes int
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &HTTPError{StatusCode: resp.StatusCode, Path: req.URL.Path}
 	}
+	length, encoding := resp.ContentLength, resp.Header.Get("Content-Encoding")
 	bodyReader := fhttp.DecompressBody(resp)
 	if bodyReader != resp.Body {
 		defer bodyReader.Close()
 	}
-	data, err := io.ReadAll(io.LimitReader(bodyReader, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("httpclient: download from %s exceeded max size %d bytes", req.URL.Path, maxBytes)
-	}
-	return data, nil
+	return readDownload(bodyReader, req.URL.Path, maxBytes, length, encoding, progress)
 }
 
-func (c *Client) downloadRawStd(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+func (c *Client) downloadRawStd(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration, progress func(int64, int64)) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	httpClient := cloneHTTPClient(c.hc, timeout)
@@ -467,14 +506,7 @@ func (c *Client) downloadRawStd(ctx context.Context, rawURL string, maxBytes int
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &HTTPError{StatusCode: resp.StatusCode, Path: req.URL.Path}
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("httpclient: download from %s exceeded max size %d bytes", req.URL.Path, maxBytes)
-	}
-	return data, nil
+	return readDownload(resp.Body, req.URL.Path, maxBytes, resp.ContentLength, resp.Header.Get("Content-Encoding"), progress)
 }
 
 func (c *Client) SessionGet(ctx context.Context, domainType string, path string, payload any, extraQuery map[string]string) (*Envelope, error) {

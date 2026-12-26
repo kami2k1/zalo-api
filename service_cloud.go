@@ -922,6 +922,12 @@ func (s *CloudService) RequestSyncV2(ctx context.Context, wakePayload map[string
 // client's authenticated cookie jar and Zalo PC headers. If maxBytes <= 0,
 // DefaultSyncDownloadMaxBytes (256 MiB) is enforced.
 func (s *CloudService) DownloadAuthenticated(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+	return s.DownloadAuthenticatedProgress(ctx, rawURL, maxBytes, nil)
+}
+
+// DownloadAuthenticatedProgress reports (received, total) on the downloading
+// goroutine. total is zero when a reliable decoded length is unavailable.
+func (s *CloudService) DownloadAuthenticatedProgress(ctx context.Context, rawURL string, maxBytes int64, progress func(received, total int64)) ([]byte, error) {
 	if s == nil || s.client == nil || s.client.http == nil {
 		return nil, errors.New("zalo: cloud service is unavailable")
 	}
@@ -931,7 +937,7 @@ func (s *CloudService) DownloadAuthenticated(ctx context.Context, rawURL string,
 	if maxBytes <= 0 {
 		maxBytes = DefaultSyncDownloadMaxBytes
 	}
-	return s.client.http.DownloadRaw(ctx, rawURL, maxBytes, 5*time.Minute)
+	return s.client.http.DownloadRawProgress(ctx, rawURL, maxBytes, 5*time.Minute, progress)
 }
 
 func (s *CloudService) SyncMediaAction(ctx context.Context, payload map[string]any) (json.RawMessage, error) {

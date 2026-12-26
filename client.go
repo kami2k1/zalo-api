@@ -57,6 +57,7 @@ type Client struct {
 	uploads        uploadTracker
 	requests       socketRequests
 	queueCursors   queueCursorState
+	broadcast      broadcastSettings
 	sendSocketHook func(cmd uint16, subCmd uint8, data any)
 	session        SessionSnapshot
 	authenticated  bool
@@ -288,6 +289,8 @@ func (c *Client) ingestServerInfoConfig(config map[string]any) {
 		return
 	}
 	c.ingestPhoneSyncConfig(config)
+	c.ingestReceiptConfig(config)
+	c.ingestBroadcastConfig(config)
 	iconVal, hasIcon := parseServerConfigBool(config["my_document_new_icon"])
 	send2MeName := parseLocalizedStringMap(config["send2me_name"])
 	legacyName := parseLocalizedStringMap(config["send2me_legacyName"])

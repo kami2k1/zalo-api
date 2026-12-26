@@ -105,6 +105,7 @@ type SendLinkReq struct {
 	Source      string
 	Thumbnail   string
 	Media       any
+	Type        int
 	TTL         int64
 	ClientID    string
 }
@@ -133,12 +134,14 @@ type SendGIFReq struct {
 }
 
 type SendContactReq struct {
-	ToUID      model.ID
-	ContactUID model.ID
-	Phone      string
-	QRCodeURL  string
-	TTL        int64
-	ClientID   string
+	ToUID       model.ID
+	ContactUID  model.ID
+	Phone       string
+	QRCodeURL   string
+	IsOA        bool
+	OAShortLink string
+	TTL         int64
+	ClientID    string
 }
 
 type ForwardReq struct {
@@ -362,7 +365,7 @@ func (s *MessageService) SendLink(ctx context.Context, req SendLinkReq) (*model.
 	payload := requestPayload{
 		"msg": msgText, "href": req.URL, "src": req.Source, "title": title,
 		"desc": req.Description, "language": language, "thumb": req.Thumbnail,
-		"type": 0, "media": media, "toId": s.resolveTargetUID(req.ToUID), "imei": imei, "mentionInfo": "",
+		"type": req.Type, "media": media, "toId": s.resolveTargetUID(req.ToUID), "imei": imei, "mentionInfo": "",
 		"clientId": cidVal, "ttl": req.TTL,
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/link", 11286, payload, nil)
@@ -663,8 +666,13 @@ func (s *MessageService) SendContact(ctx context.Context, req SendContactReq) (*
 	}
 	cidVal, cidStr := resolveClientID(req.ClientID)
 	payload := requestPayload{
-		"toId": s.resolveTargetUID(req.ToUID), "contactId": req.ContactUID.String(), "vCard": req.ContactUID.String(), "clientId": cidVal,
-		"ttl": req.TTL, "phone": req.Phone, "qrCodeUrl": req.QRCodeURL,
+		"toId": s.resolveTargetUID(req.ToUID), "contactId": req.ContactUID.String(), "clientId": cidVal,
+		"ttl": req.TTL, "qrCodeUrl": req.QRCodeURL,
+	}
+	if req.IsOA || req.OAShortLink != "" {
+		payload["oaShortLink"] = req.OAShortLink
+	} else {
+		payload["phone"], payload["vCard"] = req.Phone, req.ContactUID.String()
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/contact", 11774, payload, nil)
 	if err != nil {
@@ -752,6 +760,9 @@ func (s *MessageService) Forward(ctx context.Context, req ForwardReq) (json.RawM
 		"imei":     imei,
 		"ttl":      req.TTL,
 		"zsource":  -1,
+	}
+	if req.MsgType == 6 {
+		delete(payload, "zsource")
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainFile, "/api/message/forward", 11199, payload, nil)
 	if err != nil {
@@ -954,7 +965,11 @@ func (s *MessageService) MarkDelivered(ctx context.Context, req ReceiptReq) (jso
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/delivered", 11153, requestPayload{"msgInfos": req.MsgInfos}, nil)
+	payload, err := legacyReceiptPayload(req, false, false)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/delivered", 11153, payload, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -987,7 +1002,11 @@ func (s *MessageService) MarkSeen(ctx context.Context, req ReceiptReq) (json.Raw
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/seen", 11150, requestPayload{"msgInfos": req.MsgInfos}, nil)
+	payload, err := legacyReceiptPayload(req, false, true)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/seen", 11150, payload, nil)
 	if err != nil {
 		return nil, err
 	}

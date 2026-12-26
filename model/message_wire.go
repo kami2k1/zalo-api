@@ -28,6 +28,7 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		TTL            json.RawMessage `json:"ttl,omitempty"`
 		IsGroup        json.RawMessage `json:"isGroup,omitempty"`
 		IsE2EE         json.RawMessage `json:"isE2EE,omitempty"`
+		ParamsExt      json.RawMessage `json:"paramsExt,omitempty"`
 	}
 	var wire wireMessage
 	if err := json.Unmarshal(data, &wire); err != nil {
@@ -63,6 +64,7 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		TTL:         parseTimestamp(wire.TTL),
 		IsGroup:     parseWireBool(wire.IsGroup),
 		IsE2EE:      parseWireBool(wire.IsE2EE),
+		SkipUnread:  skipUnread(wire.ParamsExt),
 		Raw:         append(json.RawMessage(nil), data...),
 	}
 	m.TimestampMS = parseTimestamp(wire.TimestampMS)
@@ -92,6 +94,32 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		}
 	}
 	return nil
+}
+
+// The PC client suppresses badges only for an explicit zero. Missing or
+// malformed optional metadata must not make an ordinary message disappear.
+func skipUnread(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if raw[0] == '"' {
+		var text string
+		if json.Unmarshal(raw, &text) != nil {
+			return false
+		}
+		raw = []byte(text)
+	}
+	var ext struct {
+		Count json.RawMessage `json:"countUnread"`
+	}
+	if json.Unmarshal(raw, &ext) != nil {
+		return false
+	}
+	switch string(bytes.TrimSpace(ext.Count)) {
+	case "0", `"0"`, "false":
+		return true
+	}
+	return false
 }
 
 func parseTimestamp(raw json.RawMessage) int64 {

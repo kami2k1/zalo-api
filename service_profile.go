@@ -88,6 +88,9 @@ func (s *ProfileService) GetMe(ctx context.Context) (*model.AccountInfo, error) 
 		return nil, fmt.Errorf("zalo: decode account info: %w", err)
 	}
 	info.Raw = append(json.RawMessage(nil), data...)
+	if info.UID.IsEmpty() || info.UID == s.client.SelfID() {
+		s.client.setBroadcastProfile(target)
+	}
 	return &info, nil
 }
 

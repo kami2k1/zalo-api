@@ -67,6 +67,7 @@ type SessionSnapshot struct {
 	Send2MeName          map[string]string         `json:"send2me_name,omitempty"`
 	Send2MeLegacyName    map[string]string         `json:"send2me_legacy_name,omitempty"`
 	PhoneSync            *PhoneSyncConfig          `json:"phone_sync,omitempty"`
+	Receipts             ReceiptConfig             `json:"receipts,omitzero"`
 	DecryptKey           string                    `json:"decrypt_key,omitempty"`
 	IMEI                 string                    `json:"imei,omitempty"`
 	ComputerName         string                    `json:"computer_name,omitempty"`
