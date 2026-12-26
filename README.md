@@ -13,6 +13,8 @@ Thư viện **Pure Go (`CGO_ENABLED=0`)** dành cho Zalo PC (`26.10.20`, `type=2
 
 - **Pure Go (`CGO_ENABLED=0`)**: Không phụ thuộc CGO, SQLite hay Electron. Build cho Windows, Linux và macOS. Tính năng phát media trong cuộc gọi sử dụng FFmpeg bên ngoài.
 - **Đăng ký sự kiện chuẩn Go (`client.Handle.On(...)`)**: Truyền trực tiếp `func(ctx context.Context, ev event.Message)` hoặc dùng các hàm tiện ích `OnMessage`, `OnGroupMessage`, `OnReaction`, `OnError`... Không dùng kế thừa class kiểu Python OOP.
+- **Sự kiện offline và trạng thái biên nhận**: `event.Message.Offline` và `event.GroupMessage.Offline` phân biệt tin kéo bù từ hàng đợi offline. `DecodeMessageReceipt` chuẩn hóa trạng thái đã nhận/đã xem mà không làm mất các ID lớn hơn giới hạn số nguyên JavaScript.
+- **Đồng bộ điện thoại và gửi đồng thời**: `SyncState` có decoder cho `syncmsg_info`, `upload_batch` và `transfer_status`. `PhoneSyncConfig`, `ReceiptConfig` và `BroadcastConfig` phản ánh các cờ máy chủ đã nhận, để ứng dụng chọn V1/V2 và giới hạn gửi theo tài khoản.
 - **Đăng nhập QR & Quản lý phiên tự động**:
   - In mã QR Unicode ra terminal (`PrintTerminal: true`), lưu ảnh PNG (`SavePNGPath`), hoặc mở cổng web cục bộ kèm tự động làm mới khi QR hết hạn (`cmd/zalo-login`).
   - Tự động lưu và khôi phục `zpw_sek`, `zpw_enk`, `IMEI`, danh sách domain (`zpw_service_map_v3`) vào `session.json`.
