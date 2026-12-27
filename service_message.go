@@ -184,14 +184,15 @@ type DeleteMsgItem struct {
 }
 
 type DeleteMsgReq struct {
-	ToUID    model.ID
-	MsgID    model.ID
-	CliMsgID string
-	OnlyMe   int
-	OwnerID  model.ID
-	DestID   model.ID
-	ClientID string
-	Msgs     []DeleteMsgItem
+	Encrypted bool
+	ToUID     model.ID
+	MsgID     model.ID
+	CliMsgID  string
+	OnlyMe    int
+	OwnerID   model.ID
+	DestID    model.ID
+	ClientID  string
+	Msgs      []DeleteMsgItem
 }
 
 type ReceiptReq struct {
@@ -879,9 +880,6 @@ func (s *MessageService) Delete(ctx context.Context, req DeleteMsgReq) (json.Raw
 	}
 	outerCliMsgID := req.ClientID
 	if outerCliMsgID == "" {
-		outerCliMsgID = req.CliMsgID
-	}
-	if outerCliMsgID == "" {
 		outerCliMsgID = strconv.FormatInt(nextClientID(), 10)
 	}
 	msgs := buildDirectDeleteItems(req, model.ID(target), selfID)
@@ -891,6 +889,10 @@ func (s *MessageService) Delete(ctx context.Context, req DeleteMsgReq) (json.Raw
 		"msgs":     msgs,
 		"onlyMe":   onlyMe,
 		"imei":     imei,
+	}
+	if req.Encrypted {
+		payload["destType"] = 3
+		return s.client.E2EE.Delete(ctx, payload)
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/delete", 11779, payload, nil)
 	if err != nil {
@@ -938,40 +940,25 @@ func buildDirectDeleteItems(req DeleteMsgReq, target model.ID, selfID model.ID) 
 	})}
 }
 
+// DeleteConversation preserves the old single-ID API for an outgoing message
+// whose client and server IDs are identical. Only deletion for this account
+// is supported. Use DeleteConversationAt for an actual conversation preview.
 func (s *MessageService) DeleteConversation(ctx context.Context, toUID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error) {
 	return s.DeleteConversationWithIDs(ctx, toUID, lastMsgID, lastMsgID, onlyMe)
 }
 
-// DeleteConversationWithIDs keeps the client and server message identifiers
-// separate. The desktop client sends both values in objDel and the server uses
-// globalMsgId as the conversation watermark.
+// DeleteConversationWithIDs is for a last message sent by this account.
+// Use DeleteConversationAt to specify the actual author and encryption mode.
 func (s *MessageService) DeleteConversationWithIDs(ctx context.Context, toUID model.ID, cliMsgID, globalMsgID string, onlyMe int) (json.RawMessage, error) {
+	return s.DeleteConversationAt(ctx, toUID, ConversationWatermark{OwnerID: "0", CliMsgID: cliMsgID, GlobalMsgID: model.ID(globalMsgID)}, false)
+}
+
+// DeleteConversationAt deletes this account's history through last, inclusive.
+func (s *MessageService) DeleteConversationAt(ctx context.Context, toUID model.ID, last ConversationWatermark, encrypted bool) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
-	if cliMsgID == "" {
-		cliMsgID = globalMsgID
-	}
-	if globalMsgID == "" {
-		globalMsgID = cliMsgID
-	}
-	imei, _, _, _ := s.client.http.Identity()
-	converJSON, err := json.Marshal(map[string]any{"ownerId": s.client.SelfID(), "globalMsgId": globalMsgID})
-	if err != nil {
-		return nil, err
-	}
-	payload := requestPayload{
-		"toid": s.resolveTargetUID(toUID), "cliMsgId": cliMsgID, "onlyMe": onlyMe,
-		"imei": imei, "conver": string(converJSON),
-	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/deleteconver", 11778, payload, nil)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkEnvelope(env, 11778); err != nil {
-		return nil, err
-	}
-	return env.Data, nil
+	return s.client.deleteConversationAt(ctx, toUID, last, false, encrypted)
 }
 
 func (s *MessageService) MarkDelivered(ctx context.Context, req ReceiptReq) (json.RawMessage, error) {

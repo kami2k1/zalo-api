@@ -190,10 +190,12 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 
 ## `client`
 
+- `BroadcastConfig() BroadcastConfig`
 - `Close() error`
 - `Listen(ctx context.Context) error`
 - `PhoneSyncConfig() PhoneSyncConfig`
 - `QueueCursor(queueKey string) (QueueCursor, bool)`
+- `ReceiptConfig() ReceiptConfig`
 - `SelfID() model.ID`
 - `Send2MeDisplayName(lang string) string`
 - `Send2MeLegacyDisplayName(lang string) string`
@@ -211,6 +213,7 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 - `DeleteMobileSnapshot(ctx context.Context, payload map[string]any) (json.RawMessage, error)`
 - `DisposeSyncV2Session(ctx context.Context, syncID string, toDevice int, reason any) (json.RawMessage, error)`
 - `DownloadAuthenticated(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error)`
+- `DownloadAuthenticatedProgress(ctx context.Context, rawURL string, maxBytes int64, progress func(received, total int64)) ([]byte, error)`
 - `DownloadPC(ctx context.Context, payload map[string]any) (json.RawMessage, error)`
 - `FetchOldV2(ctx context.Context, req CloudHistoryReq) (CloudHistoryPage, error)`
 - `FetchRangeV2(ctx context.Context, req CloudHistoryReq) (CloudHistoryPage, error)`
@@ -400,6 +403,8 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 - `ChangeOwner(ctx context.Context, groupID model.ID, newOwnerID model.ID) error`
 - `Create(ctx context.Context, req CreateGroupReq) (*model.GroupInfo, error)`
 - `DeleteConversation(ctx context.Context, groupID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error)`
+- `DeleteConversationAt(ctx context.Context, groupID model.ID, last ConversationWatermark, encrypted bool) (json.RawMessage, error)`
+- `DeleteConversationWithIDs(ctx context.Context, groupID model.ID, cliMsgID, globalMsgID string, onlyMe int) (json.RawMessage, error)`
 - `DeleteInviteBox(ctx context.Context, groupIDs []model.ID) (json.RawMessage, error)`
 - `DeleteMsg(ctx context.Context, req GroupDeleteMsgReq) (json.RawMessage, error)`
 - `DisableLink(ctx context.Context, groupID model.ID) error`
@@ -479,6 +484,8 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 
 - `Delete(ctx context.Context, req DeleteMsgReq) (json.RawMessage, error)`
 - `DeleteConversation(ctx context.Context, toUID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error)`
+- `DeleteConversationAt(ctx context.Context, toUID model.ID, last ConversationWatermark, encrypted bool) (json.RawMessage, error)`
+- `DeleteConversationWithIDs(ctx context.Context, toUID model.ID, cliMsgID, globalMsgID string, onlyMe int) (json.RawMessage, error)`
 - `FetchImportant(ctx context.Context, page int, count int) (json.RawMessage, error)`
 - `Forward(ctx context.Context, req ForwardReq) (json.RawMessage, error)`
 - `GetLastSeenReact(ctx context.Context, req LastSeenReactReq) (json.RawMessage, error)`

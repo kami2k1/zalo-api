@@ -108,7 +108,7 @@ func TestCoreGap2_DeleteMessagePCWireFormat(t *testing.T) {
 	if _, hasOld := gotPayload["msgId"]; hasOld {
 		t.Errorf("unexpected top-level msgId: %#v", gotPayload)
 	}
-	if gotPayload["toid"] != "200" || gotPayload["cliMsgId"] != "c9001" || gotPayload["onlyMe"] != float64(1) {
+	if gotPayload["toid"] != "200" || gotPayload["cliMsgId"] == "c9001" || gotPayload["cliMsgId"] == "" || gotPayload["cliMsgId"] == nil || gotPayload["onlyMe"] != float64(1) {
 		t.Errorf("unexpected 1-1 outer payload: %#v", gotPayload)
 	}
 	wantOwn := []any{map[string]any{"cliMsgId": "c9001", "globalMsgId": "9001", "ownerId": "100", "destId": "200"}}

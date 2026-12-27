@@ -141,13 +141,14 @@ type GroupMultiUndoReq struct {
 }
 
 type GroupDeleteMsgReq struct {
-	GroupID  model.ID
-	MsgID    model.ID
-	CliMsgID string
-	OnlyMe   int
-	OwnerID  model.ID
-	ClientID string
-	Msgs     []DeleteMsgItem
+	Encrypted bool
+	GroupID   model.ID
+	MsgID     model.ID
+	CliMsgID  string
+	OnlyMe    int
+	OwnerID   model.ID
+	ClientID  string
+	Msgs      []DeleteMsgItem
 }
 
 type GroupReactReq struct {
@@ -710,9 +711,6 @@ func (s *GroupService) DeleteMsg(ctx context.Context, req GroupDeleteMsgReq) (js
 	}
 	outerCliMsgID := req.ClientID
 	if outerCliMsgID == "" {
-		outerCliMsgID = req.CliMsgID
-	}
-	if outerCliMsgID == "" {
 		outerCliMsgID = strconv.FormatInt(nextClientID(), 10)
 	}
 	msgs := buildGroupDeleteItems(req, model.ID(grid), selfID)
@@ -721,6 +719,9 @@ func (s *GroupService) DeleteMsg(ctx context.Context, req GroupDeleteMsgReq) (js
 		"cliMsgId": outerCliMsgID,
 		"msgs":     msgs,
 		"onlyMe":   onlyMe,
+	}
+	if req.Encrypted {
+		return s.client.E2EE.GroupDelete(ctx, payload)
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/deletemsg", 11834, payload, nil)
 	if err != nil {
@@ -763,42 +764,25 @@ func buildGroupDeleteItems(req GroupDeleteMsgReq, grid model.ID, selfID model.ID
 	})}
 }
 
+// DeleteConversation preserves the old single-ID API for an outgoing message
+// whose client and server IDs are identical. Only deletion for this account
+// is supported. Use DeleteConversationAt for an actual conversation preview.
 func (s *GroupService) DeleteConversation(ctx context.Context, groupID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error) {
 	return s.DeleteConversationWithIDs(ctx, groupID, lastMsgID, lastMsgID, onlyMe)
 }
 
-// DeleteConversationWithIDs preserves the separate client and global IDs used
-// by the official desktop delete-conversation request.
+// DeleteConversationWithIDs is for a last message sent by this account.
+// Use DeleteConversationAt to specify the actual author and encryption mode.
 func (s *GroupService) DeleteConversationWithIDs(ctx context.Context, groupID model.ID, cliMsgID, globalMsgID string, onlyMe int) (json.RawMessage, error) {
+	return s.DeleteConversationAt(ctx, groupID, ConversationWatermark{OwnerID: "0", CliMsgID: cliMsgID, GlobalMsgID: model.ID(globalMsgID)}, false)
+}
+
+// DeleteConversationAt deletes this account's history through last, inclusive.
+func (s *GroupService) DeleteConversationAt(ctx context.Context, groupID model.ID, last ConversationWatermark, encrypted bool) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	if err := requireGroupID(groupID); err != nil {
-		return nil, err
-	}
-	if cliMsgID == "" {
-		cliMsgID = globalMsgID
-	}
-	if globalMsgID == "" {
-		globalMsgID = cliMsgID
-	}
-	imei, _, _, _ := s.client.http.Identity()
-	converJSON, err := json.Marshal(map[string]any{"ownerId": s.client.SelfID(), "globalMsgId": globalMsgID})
-	if err != nil {
-		return nil, err
-	}
-	payload := map[string]any{
-		"grid": groupID.StripGroupPrefix(), "cliMsgId": cliMsgID,
-		"onlyMe": onlyMe, "imei": imei, "conver": string(converJSON),
-	}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/deleteconver", 11835, payload, nil)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkEnvelope(env, 11835); err != nil {
-		return nil, err
-	}
-	return env.Data, nil
+	return s.client.deleteConversationAt(ctx, groupID, last, true, encrypted)
 }
 
 func (s *GroupService) MarkDelivered(ctx context.Context, req ReceiptReq) (json.RawMessage, error) {
