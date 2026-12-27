@@ -1,11 +1,5 @@
 package zalo
 
-import (
-	"encoding/json"
-	"strconv"
-	"strings"
-)
-
 // PhoneSyncConfig contains server feature flags and per-stage timeouts for
 // phone message sync. The EnabledSet fields distinguish an explicit
 // server decision from a session that has not received the corresponding flag.
@@ -142,31 +136,7 @@ func (p PhoneSyncConfig) withTimeoutDefaults() PhoneSyncConfig {
 }
 
 func phoneTimeoutValue(raw any, units int) (int, bool) {
-	return phoneConfigInt(raw, units, 86400*units)
-}
-
-func phoneConfigInt(raw any, minimum, maximum int) (int, bool) {
-	var n int
-	switch v := raw.(type) {
-	case int:
-		n = v
-	case float64:
-		n = int(v)
-		if float64(n) != v {
-			return 0, false
-		}
-	case json.Number:
-		return phoneConfigInt(v.String(), minimum, maximum)
-	case string:
-		var err error
-		n, err = strconv.Atoi(strings.TrimSpace(v))
-		if err != nil {
-			return 0, false
-		}
-	default:
-		return 0, false
-	}
-	return n, n >= minimum && n <= maximum
+	return serverConfigInt(raw, units, 86400*units)
 }
 
 func clonePhoneSyncConfig(config *PhoneSyncConfig) *PhoneSyncConfig {
@@ -247,7 +217,7 @@ func (c *Client) ingestPhoneSyncConfig(config map[string]any) {
 			{messages["max_number_of_msg_per_conv"], &dst.MessagesPerConversation, 2147483647},
 			{messages["max_time_range_d"], &dst.MessageDays, 36500},
 		} {
-			if n, ok := phoneConfigInt(field.raw, -1, field.max); ok {
+			if n, ok := serverConfigInt(field.raw, -1, field.max); ok {
 				*field.out = n
 				changed = true
 			}

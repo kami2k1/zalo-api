@@ -875,6 +875,7 @@ func (a *AuthService) resetSession() {
 	c.session.RawUIN = ""
 	c.session.Send2MeID = ""
 	c.session.PhoneSync = nil
+	c.session.Forward = ForwardConfig{}
 	c.session.DecryptKey = ""
 	c.session.Cookies = nil
 	c.mu.Unlock()

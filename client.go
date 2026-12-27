@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -291,6 +292,7 @@ func (c *Client) ingestServerInfoConfig(config map[string]any) {
 	c.ingestPhoneSyncConfig(config)
 	c.ingestReceiptConfig(config)
 	c.ingestBroadcastConfig(config)
+	c.ingestForwardConfig(config)
 	iconVal, hasIcon := parseServerConfigBool(config["my_document_new_icon"])
 	send2MeName := parseLocalizedStringMap(config["send2me_name"])
 	legacyName := parseLocalizedStringMap(config["send2me_legacyName"])
@@ -644,4 +646,28 @@ func (c *Client) ensureCoreServices() {
 	if c.Raw == nil {
 		c.Raw = &RawService{client: c}
 	}
+}
+
+func serverConfigInt(raw any, minimum, maximum int) (int, bool) {
+	var n int
+	switch v := raw.(type) {
+	case int:
+		n = v
+	case float64:
+		n = int(v)
+		if float64(n) != v {
+			return 0, false
+		}
+	case json.Number:
+		return serverConfigInt(v.String(), minimum, maximum)
+	case string:
+		var err error
+		n, err = strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	return n, n >= minimum && n <= maximum
 }
