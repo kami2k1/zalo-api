@@ -4,6 +4,8 @@ package zalo
 // phone message sync. The EnabledSet fields distinguish an explicit
 // server decision from a session that has not received the corresponding flag.
 type PhoneSyncConfig struct {
+	BackupEnabled           bool           `json:"backup_enabled,omitempty"`
+	BackupTTLMS             int64          `json:"backup_ttl_ms,omitempty"`
 	V2ManualQuery           PhoneSyncQuery `json:"v2_manual_query,omitzero"`
 	V2AutoQuery             PhoneSyncQuery `json:"v2_auto_query,omitzero"`
 	LegacyEnabled           bool           `json:"legacy_enabled"`
@@ -65,6 +67,7 @@ func defaultPhoneSyncConfig() PhoneSyncConfig {
 	// The upstream cross_setting defaults omit the legacy global enable flag.
 	// sync_2_pc defaults global enable to false; source gates default to true.
 	return PhoneSyncConfig{
+		BackupTTLMS:   259200000,
 		V2ManualQuery: defaultPhoneSyncQuery(), V2AutoQuery: defaultPhoneSyncQuery(),
 		LegacyManualEnabled:     true,
 		LegacyFirstLoginEnabled: true,
@@ -106,6 +109,9 @@ func (c *Client) PhoneSyncConfig() PhoneSyncConfig {
 // values before converting to time.Duration, including after a cache reload.
 func (p PhoneSyncConfig) withTimeoutDefaults() PhoneSyncConfig {
 	d := defaultPhoneSyncConfig()
+	if p.BackupTTLMS < 1000 || p.BackupTTLMS > 31536000000 {
+		p.BackupTTLMS = d.BackupTTLMS
+	}
 	p.V2ManualQuery = p.V2ManualQuery.normalized()
 	p.V2AutoQuery = p.V2AutoQuery.normalized()
 	for _, v := range []struct {
@@ -174,7 +180,8 @@ func (c *Client) ingestPhoneSyncConfig(config map[string]any) {
 		legacyRaw = typoFeatures["cross_setting"]
 	}
 	legacy, _ := legacyRaw.(map[string]any)
-	if legacy == nil && v2 == nil {
+	backup, _ := features["backup_msg"].(map[string]any)
+	if legacy == nil && v2 == nil && backup == nil {
 		return
 	}
 
@@ -193,6 +200,14 @@ func (c *Client) ingestPhoneSyncConfig(config map[string]any) {
 			}
 			changed = true
 		}
+	}
+	// Backup is opt-in. PC's advanced config defaults to off and three days.
+	// The retention time is a JSON number, in milliseconds, up to one year.
+	if enabled, ok := backup["enabled"].(bool); ok {
+		merged.BackupEnabled, changed = enabled, true
+	}
+	if ttl, ok := backup["backup_ttl_ms"].(float64); ok && ttl >= 1000 && ttl <= 31536000000 && ttl == float64(int64(ttl)) {
+		merged.BackupTTLMS, changed = int64(ttl), true
 	}
 	apply(legacy["enable"], &merged.LegacyEnabled, &merged.LegacyEnabledSet)
 	apply(legacy["offFeature"], &merged.LegacyOffFeature, nil)

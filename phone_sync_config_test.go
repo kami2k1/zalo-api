@@ -212,3 +212,24 @@ func TestPhoneSyncRemotePreparationRanges(t *testing.T) {
 		t.Fatal("query limits lost on session reload")
 	}
 }
+
+func TestPhoneBackupVisibilityAndRetention(t *testing.T) {
+	c := new(Client)
+	if cfg := c.PhoneSyncConfig(); cfg.BackupEnabled || cfg.BackupTTLMS != 259200000 {
+		t.Fatal(cfg)
+	}
+	push := func(backup map[string]any) {
+		c.ingestServerInfoConfig(map[string]any{"setttings": map[string]any{"features": map[string]any{"backup_msg": backup}}})
+	}
+	push(map[string]any{"enabled": true, "backup_ttl_ms": float64(604800000)})
+	push(map[string]any{"enabled": "invalid", "backup_ttl_ms": float64(-1)})
+	cfg := c.PhoneSyncConfig()
+	if !cfg.BackupEnabled || cfg.BackupTTLMS != 604800000 || cfg.V2EnabledSet || cfg.LegacyEnabledSet {
+		t.Fatal(cfg)
+	}
+	snap := c.Session()
+	push(map[string]any{"enabled": false, "backup_ttl_ms": float64(31536000000)})
+	if v := c.PhoneSyncConfig(); v.BackupEnabled || v.BackupTTLMS != 31536000000 || !snap.PhoneSync.BackupEnabled || snap.PhoneSync.BackupTTLMS != 604800000 {
+		t.Fatal(v)
+	}
+}
