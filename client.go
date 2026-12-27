@@ -291,6 +291,7 @@ func (c *Client) ingestServerInfoConfig(config map[string]any) {
 	}
 	c.ingestPhoneSyncConfig(config)
 	c.ingestReceiptConfig(config)
+	c.ingestMediaStoreConfig(config)
 	c.ingestBroadcastConfig(config)
 	c.ingestForwardConfig(config)
 	c.ingestChatDisplayConfig(config)

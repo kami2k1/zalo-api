@@ -146,16 +146,18 @@ type MediaStoreListReq struct {
 	Type        int
 	MediaType   string
 	Limit       int
-	StartTime   int64
-	EndTime     int64
+	StartTime   int64 // Deprecated: PC applies date filters locally.
+	EndTime     int64 // Deprecated: PC applies date filters locally.
 	LastMsgID   model.ID
 	LastFetchID int64
 }
 
 type MediaStoreRemoveReq struct {
-	TargetID model.ID
-	IsGroup  bool
-	MsgIDs   []model.ID
+	TargetID  model.ID
+	IsGroup   bool
+	MediaType string
+	MediaID   model.ID   // The media-store row id, never global_msg_id.
+	MsgIDs    []model.ID // Deprecated: message IDs cannot identify media-store rows.
 }
 
 func (s *FileService) UploadPhoto(ctx context.Context, req UploadChunkReq) (*model.UploadedPhoto, error) {
@@ -956,7 +958,7 @@ func (s *FileService) PreviewMediaStore(ctx context.Context, req MediaStoreListR
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: file service is unavailable")
 	}
-	payload := s.buildMediaStoreListPayload(req, false)
+	payload := s.buildMediaStorePreviewPayload(req, false)
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainMediaStore, "/api/mediastore/preview", payload, nil)
 	if err != nil {
 		return nil, err
@@ -971,7 +973,10 @@ func (s *FileService) RemoveMediaStore(ctx context.Context, req MediaStoreRemove
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: file service is unavailable")
 	}
-	payload := s.buildMediaStoreRemovePayload(req)
+	payload, err := buildMediaStoreRemovePayload(req, false)
+	if err != nil {
+		return nil, err
+	}
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainMediaStore, "/api/mediastore/remove", payload, nil)
 	if err != nil {
 		return nil, err
@@ -1001,7 +1006,7 @@ func (s *FileService) PreviewOneOneMedia(ctx context.Context, req MediaStoreList
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: file service is unavailable")
 	}
-	payload := s.buildMediaStoreListPayload(req, true)
+	payload := s.buildMediaStorePreviewPayload(req, true)
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainMediaStoreSendMe, "/api/media/oneone/preview", payload, nil)
 	if err != nil {
 		return nil, err
@@ -1016,7 +1021,10 @@ func (s *FileService) RemoveOneOneMedia(ctx context.Context, req MediaStoreRemov
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: file service is unavailable")
 	}
-	payload := s.buildMediaStoreRemovePayload(req)
+	payload, err := buildMediaStoreRemovePayload(req, true)
+	if err != nil {
+		return nil, err
+	}
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainMediaStoreSendMe, "/api/media/oneone/remove", payload, nil)
 	if err != nil {
 		return nil, err
@@ -1098,25 +1106,15 @@ func mediaStoreTypeValue(mediaType string, legacyType int) string {
 }
 
 func (s *FileService) buildMediaStoreListPayload(req MediaStoreListReq, oneOne bool) map[string]any {
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 30
-	}
-	payload := map[string]any{
-		"media_type": mediaStoreTypeValue(req.MediaType, req.Type),
-		"limit":      limit,
+	payload := map[string]any{"media_type": mediaStoreTypeValue(req.MediaType, req.Type)}
+	if req.Limit > 0 {
+		payload["limit"] = req.Limit
 	}
 	if !req.LastMsgID.IsEmpty() {
 		payload["last_id"] = req.LastMsgID
 	}
 	if req.LastFetchID > 0 {
 		payload["lastFetchId"] = req.LastFetchID
-	}
-	if req.StartTime > 0 {
-		payload["startTime"] = req.StartTime
-	}
-	if req.EndTime > 0 {
-		payload["endTime"] = req.EndTime
 	}
 	if !oneOne {
 		payload["group_id"] = req.TargetID.StripGroupPrefix()
@@ -1125,16 +1123,37 @@ func (s *FileService) buildMediaStoreListPayload(req MediaStoreListReq, oneOne b
 	return payload
 }
 
-func (s *FileService) buildMediaStoreRemovePayload(req MediaStoreRemoveReq) map[string]any {
-	payload := map[string]any{
-		"msgIds": model.StringsFromIDs(req.MsgIDs),
-		"imei":   identityIMEI(s.client),
+// PC fetches one mixed preview across all three tabs.
+func (s *FileService) buildMediaStorePreviewPayload(req MediaStoreListReq, cloud bool) map[string]any {
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 50
 	}
-	if req.IsGroup {
-		payload["grid"] = req.TargetID.StripGroupPrefix()
+	payload := map[string]any{"limit": limit}
+	if !cloud {
 		payload["group_id"] = req.TargetID.StripGroupPrefix()
-	} else {
-		payload["toid"] = req.TargetID
+		payload["imei"] = identityIMEI(s.client)
 	}
 	return payload
+}
+
+// removeMediaFromGroup takes exactly one media row, not a list of messages.
+func buildMediaStoreRemovePayload(req MediaStoreRemoveReq, cloud bool) (map[string]any, error) {
+	if req.MediaID.IsEmpty() || req.MediaID == "0" || len(req.MsgIDs) > 0 {
+		return nil, errors.New("zalo: removing media requires a media-store id, not message ids")
+	}
+	switch req.MediaType {
+	case "media", "file", "link":
+	default:
+		return nil, errors.New("zalo: invalid media-store type")
+	}
+	payload := map[string]any{"media_type": req.MediaType, "media_id": req.MediaID}
+	if !cloud {
+		group := req.TargetID.StripGroupPrefix()
+		if group == "" || group == "0" {
+			return nil, errors.New("zalo: missing media-store group id")
+		}
+		payload["group_id"] = group
+	}
+	return payload, nil
 }

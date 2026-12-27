@@ -12,6 +12,25 @@ type PollOption struct {
 	Content  string `json:"content"`
 	Votes    int    `json:"vote"`
 	Voters   []ID   `json:"voters,omitempty"`
+	// Voted is independent of Voters, which may be omitted for anonymous polls.
+	// A nil value identifies older replies where only Voters is available.
+	Voted *bool `json:"voted,omitempty"`
+}
+
+func (option *PollOption) UnmarshalJSON(data []byte) error {
+	type legacy PollOption
+	var wire struct {
+		legacy
+		Votes *int `json:"votes"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*option = PollOption(wire.legacy)
+	if wire.Votes != nil {
+		option.Votes = *wire.Votes
+	}
+	return nil
 }
 
 type Poll struct {
@@ -30,6 +49,24 @@ type Poll struct {
 	UpdatedTime       int64           `json:"updated_time"`
 	ExpiredTime       int64           `json:"expired_time"`
 	Raw               json.RawMessage `json:"raw,omitempty"`
+}
+
+// Keep accepting existing desktop archives while giving PC wire fields
+// precedence even when the server explicitly sends false.
+func (poll *Poll) UnmarshalJSON(data []byte) error {
+	type legacy Poll
+	var wire struct {
+		legacy
+		Hidden *bool `json:"is_hide_vote_preview"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*poll = Poll(wire.legacy)
+	if wire.Hidden != nil {
+		poll.HideVotePreview = *wire.Hidden
+	}
+	return nil
 }
 
 type BoardItem struct {
