@@ -12,7 +12,7 @@ import (
 func TestPhoneSyncConfigUnknownDefaults(t *testing.T) {
 	var c *Client
 	got := c.PhoneSyncConfig()
-	if got.LegacyConfirmSeconds != 180 || got.LegacyWaitDBSeconds != 600 || got.V2ManualConfirmMS != 600000 || got.V2AutoConfirmMS != 600000 || got.V2PausedMS != 600000 {
+	if got.LegacyConfirmSeconds != 180 || got.LegacyWaitDBSeconds != 600 || got.V2ManualConfirmMS != 600000 || got.V2AutoConfirmMS != 600000 || got.V2PausedMS != 600000 || got.V2ManualBatchMS != 10000 || got.V2AutoBatchMS != 10000 || got.V2ManualWakeMS != 180000 || got.V2AutoWakeMS != 180000 {
 		t.Fatalf("default sync timeouts differ from renderer: %+v", got)
 	}
 	if got.LegacyEnabledSet || got.V2EnabledSet || got.LegacyEnabled || got.V2Enabled {
@@ -33,12 +33,12 @@ func TestPhoneSyncTimeoutsMergeWithOldSession(t *testing.T) {
 		"cross_setting": map[string]any{"cfTimeout": "210", "waitDbTimeout": float64(900)},
 		"sync_2_pc": map[string]any{
 			"sync_paused_timeout_ms": json.Number("200000"),
-			"manual_sync":            map[string]any{"awaiting_mobile_timeout_ms": 300000},
-			"auto_sync":              map[string]any{"awaiting_mobile_timeout_ms": "500000"},
+			"manual_sync":            map[string]any{"awaiting_mobile_timeout_ms": 300000, "batch_timeout": 12000, "wakeup_timeout": 240000},
+			"auto_sync":              map[string]any{"awaiting_mobile_timeout_ms": "500000", "batch_timeout": "13000", "wakeup_timeout": "250000"},
 		},
 	}}})
 	got := c.PhoneSyncConfig()
-	if got.LegacyConfirmSeconds != 210 || got.LegacyWaitDBSeconds != 900 || got.V2ManualConfirmMS != 300000 || got.V2AutoConfirmMS != 500000 || got.V2PausedMS != 200000 {
+	if got.LegacyConfirmSeconds != 210 || got.LegacyWaitDBSeconds != 900 || got.V2ManualConfirmMS != 300000 || got.V2AutoConfirmMS != 500000 || got.V2PausedMS != 200000 || got.V2ManualBatchMS != 12000 || got.V2AutoBatchMS != 13000 || got.V2ManualWakeMS != 240000 || got.V2AutoWakeMS != 250000 {
 		t.Fatalf("server policy: %+v", got)
 	}
 	for _, bad := range []any{nil, 0, -1, 0.5, 900.5, true, "bad", "9007199254740992"} {

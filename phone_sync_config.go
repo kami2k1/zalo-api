@@ -25,6 +25,12 @@ type PhoneSyncConfig struct {
 	V2ManualConfirmMS       int  `json:"v2_manual_confirm_ms,omitempty"`
 	V2AutoConfirmMS         int  `json:"v2_auto_confirm_ms,omitempty"`
 	V2PausedMS              int  `json:"v2_paused_ms,omitempty"`
+	V2ManualBatchMS         int  `json:"v2_manual_batch_ms,omitempty"`
+	V2AutoBatchMS           int  `json:"v2_auto_batch_ms,omitempty"`
+	V2ManualWakeMS          int  `json:"v2_manual_wake_ms,omitempty"`
+	V2AutoWakeMS            int  `json:"v2_auto_wake_ms,omitempty"`
+	V2ConversationBatchSize int  `json:"v2_conversation_batch_size,omitempty"`
+	V2TransferBatchSize     int  `json:"v2_transfer_batch_size,omitempty"`
 }
 
 func defaultPhoneSyncConfig() PhoneSyncConfig {
@@ -41,6 +47,12 @@ func defaultPhoneSyncConfig() PhoneSyncConfig {
 		V2ManualConfirmMS:       600000,
 		V2AutoConfirmMS:         600000,
 		V2PausedMS:              600000,
+		V2ManualBatchMS:         10000,
+		V2AutoBatchMS:           10000,
+		V2ManualWakeMS:          180000,
+		V2AutoWakeMS:            180000,
+		V2ConversationBatchSize: 1000,
+		V2TransferBatchSize:     SyncV2DefaultBatchSize,
 	}
 }
 
@@ -74,10 +86,20 @@ func (p PhoneSyncConfig) withTimeoutDefaults() PhoneSyncConfig {
 		{&p.V2ManualConfirmMS, d.V2ManualConfirmMS, 1000},
 		{&p.V2AutoConfirmMS, d.V2AutoConfirmMS, 1000},
 		{&p.V2PausedMS, d.V2PausedMS, 1000},
+		{&p.V2ManualBatchMS, d.V2ManualBatchMS, 1000},
+		{&p.V2AutoBatchMS, d.V2AutoBatchMS, 1000},
+		{&p.V2ManualWakeMS, d.V2ManualWakeMS, 1000},
+		{&p.V2AutoWakeMS, d.V2AutoWakeMS, 1000},
 	} {
 		if *v.field < v.units || *v.field > 86400*v.units {
 			*v.field = v.fallback
 		}
+	}
+	if p.V2ConversationBatchSize < 1 || p.V2ConversationBatchSize > 10000 {
+		p.V2ConversationBatchSize = d.V2ConversationBatchSize
+	}
+	if p.V2TransferBatchSize < 50 || p.V2TransferBatchSize > 10000 {
+		p.V2TransferBatchSize = d.V2TransferBatchSize
 	}
 	return p
 }
@@ -181,6 +203,18 @@ func (c *Client) ingestPhoneSyncConfig(config map[string]any) {
 	timeout(manualSync["awaiting_mobile_timeout_ms"], &merged.V2ManualConfirmMS, 1000)
 	timeout(autoSync["awaiting_mobile_timeout_ms"], &merged.V2AutoConfirmMS, 1000)
 	timeout(v2["sync_paused_timeout_ms"], &merged.V2PausedMS, 1000)
+	// The receiver uses different timers after confirmation and after a
+	// wake-up request. Both are expressed in milliseconds in sync_2_pc.
+	timeout(manualSync["batch_timeout"], &merged.V2ManualBatchMS, 1000)
+	timeout(autoSync["batch_timeout"], &merged.V2AutoBatchMS, 1000)
+	timeout(manualSync["wakeup_timeout"], &merged.V2ManualWakeMS, 1000)
+	timeout(autoSync["wakeup_timeout"], &merged.V2AutoWakeMS, 1000)
+	if value, ok := phoneTimeoutValue(v2["conversations_batch_size"], 1); ok && value <= 10000 {
+		merged.V2ConversationBatchSize, changed = value, true
+	}
+	if value, ok := phoneTimeoutValue(v2["transfer_batch_size"], 1); ok && value >= 50 && value <= 10000 {
+		merged.V2TransferBatchSize, changed = value, true
+	}
 	if changed {
 		// Replace rather than mutate a config already handed to a snapshot.
 		c.session.PhoneSync = &merged
