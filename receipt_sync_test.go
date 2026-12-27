@@ -159,15 +159,24 @@ func TestLastSeenSocket577AndNestedHTTP(t *testing.T) {
 			if n == 2 {
 				wantCmd = 614
 			}
+			if n == 3 {
+				wantCmd = 578
+			}
 			if f.Cmd != wantCmd || f.SubCmd != 0 || id == "" {
 				t.Errorf("unexpected last seen frame %d/%d", f.Cmd, f.SubCmd)
 			}
-			checkWireJSON(t, f.Body, fmt.Sprintf(`{"group":["51"],"oneone":["23"],"reqId":%q}`, id))
+			reply := data
+			if n == 3 {
+				checkWireJSON(t, f.Body, fmt.Sprintf(`{"subtabs":[{"sct":1,"id":0},{"sct":3,"id":0}],"reqId":%q}`, id))
+				reply = `{"clearUnreadInfo":[{"idTo":"0","sct":1,"lastMsgId":"9007199254740993"},{"idTo":0,"sct":"3","ts":1777123456789},{"idTo":-1,"sct":1,"lastMsgId":"40"},{"idTo":0,"sct":2,"ts":"1234"}]}`
+			} else {
+				checkWireJSON(t, f.Body, fmt.Sprintf(`{"group":["51"],"oneone":["23"],"reqId":%q}`, id))
+			}
 			code := 0
 			if n == 1 {
 				code = -69
 			}
-			if err := send(f.Cmd, fmt.Sprintf(`{"data":{"reqId":%q,"data":{"error_code":%d,"data":%s}}}`, id, code, data)); err != nil {
+			if err := send(f.Cmd, fmt.Sprintf(`{"data":{"reqId":%q,"data":{"error_code":%d,"data":%s}}}`, id, code, reply)); err != nil {
 				return
 			}
 			n++
@@ -201,6 +210,11 @@ func TestLastSeenSocket577AndNestedHTTP(t *testing.T) {
 	}
 	if raw, err := c.Message.GetLastSeenReact(ctx, LastSeenReactReq{GroupIDs: []model.ID{"g51"}, UserIDs: []model.ID{"23"}}); err != nil || string(raw) != data {
 		t.Fatalf("reaction status on socket 614: %s %v", raw, err)
+	}
+	c.ingestReceiptConfig(map[string]any{"settings": map[string]any{"features": map[string]any{"unread_sub_chat_tab": map[string]any{"enable_seen_by_ts": 3}}}})
+	tabs, err := c.Conv.GetLastSeenTabs(ctx, []ChatTab{ChatTabOther})
+	if err != nil || len(tabs) != 2 || tabs[0].Tab != ChatTabOther || tabs[0].MessageID != "9007199254740993" || tabs[1].TimestampMS != 1777123456789 {
+		t.Fatalf("bad 578 reply %+v %v", tabs, err)
 	}
 	cancel()
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {

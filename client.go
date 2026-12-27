@@ -293,6 +293,7 @@ func (c *Client) ingestServerInfoConfig(config map[string]any) {
 	c.ingestReceiptConfig(config)
 	c.ingestBroadcastConfig(config)
 	c.ingestForwardConfig(config)
+	c.ingestChatDisplayConfig(config)
 	iconVal, hasIcon := parseServerConfigBool(config["my_document_new_icon"])
 	send2MeName := parseLocalizedStringMap(config["send2me_name"])
 	legacyName := parseLocalizedStringMap(config["send2me_legacyName"])

@@ -595,6 +595,16 @@ func (c *Client) SessionGetCommand(ctx context.Context, domainType string, path 
 }
 
 func (c *Client) SessionPostCommand(ctx context.Context, domainType string, path string, commandID int, payload any, extraQuery map[string]string) (*Envelope, error) {
+	return c.sessionPostForm(ctx, domainType, path, commandID, payload, extraQuery, "params=")
+}
+
+// SessionPostTabSeen follows the dedicated PC chat-container transport.
+// Its form value starts with a literal dollar before the encoded parameters.
+func (c *Client) SessionPostTabSeen(ctx context.Context, domainType, path string, commandID int, payload any) (*Envelope, error) {
+	return c.sessionPostForm(ctx, domainType, path, commandID, payload, nil, "params=$")
+}
+
+func (c *Client) sessionPostForm(ctx context.Context, domainType, path string, commandID int, payload any, extraQuery map[string]string, prefix string) (*Envelope, error) {
 	baseURL := c.registry.Resolve(domainType)
 	zpwVer, zpwType, _ := c.registry.Versions()
 	fullURL := baseURL + path + "?" + endpoints.CommonQuery(zpwVer, zpwType)
@@ -605,7 +615,7 @@ func (c *Client) SessionPostCommand(ctx context.Context, domainType string, path
 	if err != nil {
 		return nil, err
 	}
-	body := []byte("params=" + crypto.EncodeURIComponent(encoded))
+	body := []byte(prefix + crypto.EncodeURIComponent(encoded))
 	env, err := c.executeWithRetryCommand(ctx, domainType, http.MethodPost, fullURL, "application/x-www-form-urlencoded", body, requestOptions{commandID: commandID})
 	if err != nil {
 		return nil, err
