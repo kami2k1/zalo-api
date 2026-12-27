@@ -2,6 +2,7 @@ package event
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/kami2k1/zalo-api/model"
@@ -90,4 +91,51 @@ type ClearUnread struct {
 	ConvID    model.ID        `json:"convId"`
 	IsGroup   bool            `json:"isGroup"`
 	Raw       json.RawMessage `json:"raw,omitempty"`
+}
+
+// HasMessageCursor separates a wire notification from evidence that the
+// other device actually read this conversation through a particular message.
+func (e ClearUnread) HasMessageCursor() bool {
+	return !e.Subchat && validReadCursor(e.LastMsgID)
+}
+
+func validReadCursor(id model.ID) bool {
+	s := id.String()
+	return len(s) <= 128 && strings.Trim(s, "0") != "" && strings.Trim(s, "0123456789") == ""
+}
+
+// ReactionRead is a separate cursor namespace from ordinary messages.
+// Control command 613 and clearUnreadsReact must never clear message badges.
+type ReactionRead struct {
+	ConvID         model.ID
+	IsGroup        bool
+	LastReactionID model.ID
+}
+
+func DecodeReactionRead(raw json.RawMessage) (ReactionRead, bool) {
+	var v struct {
+		To      model.ID `json:"idTo"`
+		IsGroup model.ID `json:"isGroup"`
+		Last    model.ID `json:"lastMsgId"`
+		Type    model.ID `json:"type"`
+	}
+	if json.Unmarshal(raw, &v) != nil || v.Type != "1" || !validReadCursor(v.Last) || !validReadCursor(model.ID(v.To.StripGroupPrefix())) {
+		return ReactionRead{}, false
+	}
+	group := strings.HasPrefix(v.To.String(), "g")
+	switch v.IsGroup {
+	case "true", "1":
+		group = true
+	case "false", "0":
+		if group {
+			return ReactionRead{}, false
+		}
+	case "":
+		if !group {
+			return ReactionRead{}, false
+		}
+	default:
+		return ReactionRead{}, false
+	}
+	return ReactionRead{ConvID: v.To, IsGroup: group, LastReactionID: v.Last}, true
 }

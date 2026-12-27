@@ -14,6 +14,7 @@ import (
 
 	"github.com/kami2k1/zalo-api/internal/endpoints"
 	"github.com/kami2k1/zalo-api/internal/httpclient"
+	"github.com/kami2k1/zalo-api/internal/ws"
 	"github.com/kami2k1/zalo-api/model"
 )
 
@@ -1229,6 +1230,21 @@ func (s *MessageService) GetLastSeenReact(ctx context.Context, req LastSeenReact
 		}
 	}
 	payload := requestPayload{"group": model.StripGroupIDs(req.GroupIDs), "oneone": model.StringsFromIDs(users)}
+	// The renderer uses 614 while connected and falls back to the HTTP
+	// endpoint if the socket cannot resolve the request.
+	if raw, err := s.client.requestSocket(ctx, ws.CmdGetLastSeenReact, payload, 3*time.Second); err == nil {
+		if data, err := preloadResponse(raw, int(ws.CmdGetLastSeenReact)); err == nil {
+			var wire struct {
+				Clear []json.RawMessage `json:"clearUnreadInfo"`
+			}
+			if json.Unmarshal(data, &wire) == nil && wire.Clear != nil {
+				return data, nil
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainReaction, "/api/react/gLastSn", 12450, payload, nil)
 	if err != nil {
 		return nil, err

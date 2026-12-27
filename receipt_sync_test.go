@@ -15,6 +15,7 @@ import (
 	"github.com/kami2k1/zalo-api/event"
 	"github.com/kami2k1/zalo-api/internal/crypto"
 	"github.com/kami2k1/zalo-api/internal/ws"
+	"github.com/kami2k1/zalo-api/model"
 )
 
 func TestDecodeMessageReceiptPreloadAndLive(t *testing.T) {
@@ -154,12 +155,16 @@ func TestLastSeenSocket577AndNestedHTTP(t *testing.T) {
 				continue
 			}
 			id := fieldString(f.Body, "reqId")
-			if f.Cmd != 577 || f.SubCmd != 0 || id == "" {
+			wantCmd := uint16(577)
+			if n == 2 {
+				wantCmd = 614
+			}
+			if f.Cmd != wantCmd || f.SubCmd != 0 || id == "" {
 				t.Errorf("unexpected last seen frame %d/%d", f.Cmd, f.SubCmd)
 			}
 			checkWireJSON(t, f.Body, fmt.Sprintf(`{"group":["51"],"oneone":["23"],"reqId":%q}`, id))
 			code := 0
-			if n > 0 {
+			if n == 1 {
 				code = -69
 			}
 			if err := send(f.Cmd, fmt.Sprintf(`{"data":{"reqId":%q,"data":{"error_code":%d,"data":%s}}}`, id, code, data)); err != nil {
@@ -194,6 +199,9 @@ func TestLastSeenSocket577AndNestedHTTP(t *testing.T) {
 	if _, err := c.Conv.GetLastSeen(ctx, ids); !errors.As(err, &api) || api.ErrorCode != -69 || api.ServiceCode != 577 {
 		t.Fatalf("nested server error was lost: %v", err)
 	}
+	if raw, err := c.Message.GetLastSeenReact(ctx, LastSeenReactReq{GroupIDs: []model.ID{"g51"}, UserIDs: []model.ID{"23"}}); err != nil || string(raw) != data {
+		t.Fatalf("reaction status on socket 614: %s %v", raw, err)
+	}
 	cancel()
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 		t.Error(err)
@@ -210,5 +218,48 @@ func TestLastSeenSocket577AndNestedHTTP(t *testing.T) {
 	defer httpClient.Close()
 	if raw, err := httpClient.Conv.GetLastSeen(t.Context(), ids); err != nil || string(raw) != data {
 		t.Fatalf("HTTP returned %s, %v", raw, err)
+	}
+}
+
+func TestReactionControlDoesNotClearMessageUnread(t *testing.T) {
+	c, err := NewClient(Config{HandlerWorkers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	seen, reads, reacts := make(chan event.ClearUnread, 4), make(chan event.ReactionRead, 4), make(chan event.Reaction, 4)
+	c.Handle.OnClearUnread(func(_ context.Context, v event.ClearUnread) { seen <- v })
+	c.Handle.OnReactionRead(func(_ context.Context, v event.ReactionRead) { reads <- v })
+	c.Handle.OnReaction(func(_ context.Context, v event.Reaction) { reacts <- v })
+	c.handleControlFrame(ws.Frame{Cmd: 613}, []byte(`{"clearUnreads":[{"type":1,"idTo":"52","isGroup":1,"lastMsgId":"9999999999999999991"},{"type":2,"idTo":"52","isGroup":1,"lastMsgId":"200"}]}`))
+	c.handleControlFrame(ws.Frame{Cmd: 612}, []byte(`{"reactions":[{"idTo":"g52","uidFrom":"72","msgId":"9007199254740999","content":{"rIcon":"/-strong","rType":3,"rMsg":[{"gMsgID":"700"},{"gMsgID":"701"}]}}]}`))
+	select {
+	case r := <-reads:
+		if !r.IsGroup || r.ConvID != "52" || r.LastReactionID != "9999999999999999991" {
+			t.Fatal(r)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing reaction cursor")
+	}
+	for _, mid := range []model.ID{"700", "701"} {
+		select {
+		case r := <-reacts:
+			if !r.IsGroup || r.GroupID != "g52" || r.MsgID != mid || r.ReactMsgID != "9007199254740999" {
+				t.Fatalf("wrong target %+v", r)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing reaction")
+		}
+	}
+	if len(seen) != 0 || len(reads) != 0 {
+		t.Fatal("reaction crossed into conversation read state")
+	}
+	for _, mid := range []model.ID{"", "0", "000", "-1", "null", "4.5", "1e5"} {
+		if (event.ClearUnread{LastMsgID: mid}).HasMessageCursor() {
+			t.Fatalf("accepted %s", mid)
+		}
+	}
+	if !(event.ClearUnread{LastMsgID: "9999999999999999991"}).HasMessageCursor() {
+		t.Fatal("lost large message cursor")
 	}
 }

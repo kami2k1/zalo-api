@@ -77,6 +77,8 @@ func (d *Dispatcher) On(fn any) (unsubscribe func()) {
 		key, invoke = "delivered", func(ctx context.Context, ev any) { handler(ctx, ev.(event.Delivered)) }
 	case func(context.Context, event.Seen):
 		key, invoke = "seen", func(ctx context.Context, ev any) { handler(ctx, ev.(event.Seen)) }
+	case func(context.Context, event.ReactionRead):
+		key, invoke = "reaction_read", func(ctx context.Context, ev any) { handler(ctx, ev.(event.ReactionRead)) }
 	case func(context.Context, event.ClearUnread):
 		key, invoke = "clear_unread", func(ctx context.Context, ev any) { handler(ctx, ev.(event.ClearUnread)) }
 	case func(context.Context, event.GroupControl):
@@ -162,6 +164,10 @@ func (d *Dispatcher) OnDelivered(fn func(context.Context, event.Delivered)) func
 }
 
 func (d *Dispatcher) OnSeen(fn func(context.Context, event.Seen)) func() {
+	return d.On(fn)
+}
+
+func (d *Dispatcher) OnReactionRead(fn func(context.Context, event.ReactionRead)) func() {
 	return d.On(fn)
 }
 
@@ -318,6 +324,8 @@ func eventKey(ev any) (string, bool) {
 		return "delivered", true
 	case event.Seen:
 		return "seen", true
+	case event.ReactionRead:
+		return "reaction_read", true
 	case event.ClearUnread:
 		return "clear_unread", true
 	case event.GroupControl:

@@ -729,6 +729,7 @@ func (c *Client) dispatchReactionItem(ctx context.Context, raw json.RawMessage, 
 		CliMsgID model.ID        `json:"cliMsgId"`
 		UIDFrom  model.ID        `json:"uidFrom"`
 		IDTo     model.ID        `json:"idTo"`
+		IsGroup  model.ID        `json:"isGroup"`
 		GroupID  model.ID        `json:"groupId"`
 		RIcon    string          `json:"rIcon"`
 		RType    *int            `json:"rType"`
@@ -821,6 +822,7 @@ func (c *Client) dispatchReactionItem(ctx context.Context, raw json.RawMessage, 
 		senderID = c.SelfID()
 	}
 	targetID := wire.IDTo
+	isGroup = isGroup || wire.IsGroup == "1" || wire.IsGroup == "true" || !wire.GroupID.IsEmpty() || strings.HasPrefix(targetID.String(), "g")
 	if !isGroup && targetID == "0" {
 		targetID = c.SelfID()
 	}
@@ -853,22 +855,38 @@ func (c *Client) dispatchReactionItem(ctx context.Context, raw json.RawMessage, 
 
 func (c *Client) dispatchReactionPayload(ctx context.Context, payload []byte, defaultGroup bool) bool {
 	var batch struct {
-		Reacts      []json.RawMessage `json:"reacts"`
-		ReactGroups []json.RawMessage `json:"reactGroups"`
+		Reacts         []json.RawMessage `json:"reacts"`
+		ReactGroups    []json.RawMessage `json:"reactGroups"`
+		Reactions      []json.RawMessage `json:"reactions"`
+		Clears         []json.RawMessage `json:"clearUnreads"`
+		ClearReactions []json.RawMessage `json:"clearUnreadsReact"`
 	}
-	if json.Unmarshal(payload, &batch) == nil && (len(batch.Reacts) > 0 || len(batch.ReactGroups) > 0) {
-		dispatched := false
-		for _, item := range batch.Reacts {
+	if json.Unmarshal(payload, &batch) != nil {
+		return false
+	}
+	dispatched := false
+	for _, list := range [][]json.RawMessage{batch.Clears, batch.ClearReactions} {
+		for _, item := range list {
+			if v, ok := event.DecodeReactionRead(item); ok {
+				_ = c.Handle.Dispatch(ctx, v)
+				dispatched = true
+			}
+		}
+	}
+	for _, list := range [][]json.RawMessage{batch.Reacts, batch.Reactions} {
+		for _, item := range list {
 			if c.dispatchReactionItem(ctx, item, defaultGroup) {
 				dispatched = true
 			}
 		}
-		for _, item := range batch.ReactGroups {
-			if c.dispatchReactionItem(ctx, item, true) {
-				dispatched = true
-			}
+	}
+	for _, item := range batch.ReactGroups {
+		if c.dispatchReactionItem(ctx, item, true) {
+			dispatched = true
 		}
-		return dispatched
+	}
+	if dispatched {
+		return true
 	}
 	return c.dispatchReactionItem(ctx, payload, defaultGroup)
 }
