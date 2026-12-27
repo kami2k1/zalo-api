@@ -99,3 +99,28 @@ func TestSyncSocketChecksInnerStatusWithoutRewritingSuccess(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncReplyRejectsErrorsBesideRequestIDAndQuotedCodes(t *testing.T) {
+	for _, cmd := range []uint16{590, 591, 592} {
+		for _, raw := range []string{
+			`{"reqId":"123","code":211,"data":{}}`,
+			`{"error_code":"211","data":{"reqId":"123","data":{}}}`,
+			`{"reqId":"123","data":{"errorCode":"211"}}`,
+			`{"reqId":"123","data":{"data":{"err":"211"}}}`,
+		} {
+			key, result, ok := parseSocketReply(cmd, []byte(raw))
+			var api *APIError
+			if !ok || key.id != "123" || !errors.As(result.err, &api) || api.ErrorCode != 211 || api.ServiceCode != int(cmd) {
+				t.Fatalf("cmd=%d wire=%s err=%v", cmd, raw, result.err)
+			}
+		}
+		_, result, ok := parseSocketReply(cmd, []byte(`{"reqId":"123","data":{"code":"invalid"}}`))
+		if !ok || result.err == nil {
+			t.Fatal("malformed status silently succeeded")
+		}
+		_, result, ok = parseSocketReply(cmd, []byte(`{"reqId":"123","error_code":"0","data":{"code":"0","syncId":"s"}}`))
+		if !ok || result.err != nil || !strings.Contains(string(result.data), "syncId") {
+			t.Fatal("valid quoted zero rejected")
+		}
+	}
+}

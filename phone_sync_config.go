@@ -10,33 +10,68 @@ import (
 // phone message sync. The EnabledSet fields distinguish an explicit
 // server decision from a session that has not received the corresponding flag.
 type PhoneSyncConfig struct {
-	LegacyEnabled           bool `json:"legacy_enabled"`
-	LegacyEnabledSet        bool `json:"legacy_enabled_set"`
-	LegacyOffFeature        bool `json:"legacy_off_feature"`
-	LegacyManualEnabled     bool `json:"legacy_manual_enabled"`
-	LegacyFirstLoginEnabled bool `json:"legacy_first_login_enabled"`
-	LegacyOverQueueEnabled  bool `json:"legacy_over_queue_enabled"`
-	V2Enabled               bool `json:"v2_enabled"`
-	V2EnabledSet            bool `json:"v2_enabled_set"`
-	V2SettingEnabled        bool `json:"v2_setting_enabled"`
-	V2AutoSyncEnabled       bool `json:"v2_auto_sync_enabled"`
-	LegacyConfirmSeconds    int  `json:"legacy_confirm_seconds,omitempty"`
-	LegacyWaitDBSeconds     int  `json:"legacy_wait_db_seconds,omitempty"`
-	V2ManualConfirmMS       int  `json:"v2_manual_confirm_ms,omitempty"`
-	V2AutoConfirmMS         int  `json:"v2_auto_confirm_ms,omitempty"`
-	V2PausedMS              int  `json:"v2_paused_ms,omitempty"`
-	V2ManualBatchMS         int  `json:"v2_manual_batch_ms,omitempty"`
-	V2AutoBatchMS           int  `json:"v2_auto_batch_ms,omitempty"`
-	V2ManualWakeMS          int  `json:"v2_manual_wake_ms,omitempty"`
-	V2AutoWakeMS            int  `json:"v2_auto_wake_ms,omitempty"`
-	V2ConversationBatchSize int  `json:"v2_conversation_batch_size,omitempty"`
-	V2TransferBatchSize     int  `json:"v2_transfer_batch_size,omitempty"`
+	V2ManualQuery           PhoneSyncQuery `json:"v2_manual_query,omitzero"`
+	V2AutoQuery             PhoneSyncQuery `json:"v2_auto_query,omitzero"`
+	LegacyEnabled           bool           `json:"legacy_enabled"`
+	LegacyEnabledSet        bool           `json:"legacy_enabled_set"`
+	LegacyOffFeature        bool           `json:"legacy_off_feature"`
+	LegacyManualEnabled     bool           `json:"legacy_manual_enabled"`
+	LegacyFirstLoginEnabled bool           `json:"legacy_first_login_enabled"`
+	LegacyOverQueueEnabled  bool           `json:"legacy_over_queue_enabled"`
+	V2Enabled               bool           `json:"v2_enabled"`
+	V2EnabledSet            bool           `json:"v2_enabled_set"`
+	V2SettingEnabled        bool           `json:"v2_setting_enabled"`
+	V2AutoSyncEnabled       bool           `json:"v2_auto_sync_enabled"`
+	LegacyConfirmSeconds    int            `json:"legacy_confirm_seconds,omitempty"`
+	LegacyWaitDBSeconds     int            `json:"legacy_wait_db_seconds,omitempty"`
+	V2ManualConfirmMS       int            `json:"v2_manual_confirm_ms,omitempty"`
+	V2AutoConfirmMS         int            `json:"v2_auto_confirm_ms,omitempty"`
+	V2PausedMS              int            `json:"v2_paused_ms,omitempty"`
+	V2ManualBatchMS         int            `json:"v2_manual_batch_ms,omitempty"`
+	V2AutoBatchMS           int            `json:"v2_auto_batch_ms,omitempty"`
+	V2ManualWakeMS          int            `json:"v2_manual_wake_ms,omitempty"`
+	V2AutoWakeMS            int            `json:"v2_auto_wake_ms,omitempty"`
+	V2ConversationBatchSize int            `json:"v2_conversation_batch_size,omitempty"`
+	V2TransferBatchSize     int            `json:"v2_transfer_batch_size,omitempty"`
+}
+
+// PhoneSyncQuery describes the remote preparation ranges for one source.
+// -1 requests all available history, while a count of 0 disables that stage.
+// Configured distinguishes an old cached session with missing fields.
+type PhoneSyncQuery struct {
+	Configured              bool `json:"configured"`
+	ConversationLimit       int  `json:"conversation_limit"`
+	ConversationDays        int  `json:"conversation_days"`
+	MessagesPerConversation int  `json:"messages_per_conversation"`
+	MessageDays             int  `json:"message_days"`
+}
+
+func defaultPhoneSyncQuery() PhoneSyncQuery {
+	return PhoneSyncQuery{Configured: true, ConversationLimit: -1, ConversationDays: -1, MessagesPerConversation: -1, MessageDays: -1}
+}
+
+func (q PhoneSyncQuery) normalized() PhoneSyncQuery {
+	if !q.Configured {
+		return defaultPhoneSyncQuery()
+	}
+	for _, n := range []*int{&q.ConversationLimit, &q.MessagesPerConversation} {
+		if *n < -1 || *n > 2147483647 {
+			*n = -1
+		}
+	}
+	for _, n := range []*int{&q.ConversationDays, &q.MessageDays} {
+		if *n < -1 || *n > 36500 {
+			*n = -1
+		}
+	}
+	return q
 }
 
 func defaultPhoneSyncConfig() PhoneSyncConfig {
 	// The upstream cross_setting defaults omit the legacy global enable flag.
 	// sync_2_pc defaults global enable to false; source gates default to true.
 	return PhoneSyncConfig{
+		V2ManualQuery: defaultPhoneSyncQuery(), V2AutoQuery: defaultPhoneSyncQuery(),
 		LegacyManualEnabled:     true,
 		LegacyFirstLoginEnabled: true,
 		LegacyOverQueueEnabled:  true,
@@ -77,6 +112,8 @@ func (c *Client) PhoneSyncConfig() PhoneSyncConfig {
 // values before converting to time.Duration, including after a cache reload.
 func (p PhoneSyncConfig) withTimeoutDefaults() PhoneSyncConfig {
 	d := defaultPhoneSyncConfig()
+	p.V2ManualQuery = p.V2ManualQuery.normalized()
+	p.V2AutoQuery = p.V2AutoQuery.normalized()
 	for _, v := range []struct {
 		field           *int
 		fallback, units int
@@ -105,6 +142,10 @@ func (p PhoneSyncConfig) withTimeoutDefaults() PhoneSyncConfig {
 }
 
 func phoneTimeoutValue(raw any, units int) (int, bool) {
+	return phoneConfigInt(raw, units, 86400*units)
+}
+
+func phoneConfigInt(raw any, minimum, maximum int) (int, bool) {
 	var n int
 	switch v := raw.(type) {
 	case int:
@@ -115,7 +156,7 @@ func phoneTimeoutValue(raw any, units int) (int, bool) {
 			return 0, false
 		}
 	case json.Number:
-		return phoneTimeoutValue(v.String(), units)
+		return phoneConfigInt(v.String(), minimum, maximum)
 	case string:
 		var err error
 		n, err = strconv.Atoi(strings.TrimSpace(v))
@@ -125,7 +166,7 @@ func phoneTimeoutValue(raw any, units int) (int, bool) {
 	default:
 		return 0, false
 	}
-	return n, n >= units && n <= 86400*units
+	return n, n >= minimum && n <= maximum
 }
 
 func clonePhoneSyncConfig(config *PhoneSyncConfig) *PhoneSyncConfig {
@@ -193,6 +234,27 @@ func (c *Client) ingestPhoneSyncConfig(config map[string]any) {
 	autoSync, _ := v2["auto_sync"].(map[string]any)
 	apply(autoSync["enable"], &merged.V2AutoSyncEnabled, nil)
 	manualSync, _ := v2["manual_sync"].(map[string]any)
+	query := func(src map[string]any, dst *PhoneSyncQuery) {
+		list, _ := src["sync_conv_list"].(map[string]any)
+		messages, _ := src["sync_all_remaining_msg"].(map[string]any)
+		for _, field := range []struct {
+			raw any
+			out *int
+			max int
+		}{
+			{list["max_number_of_conv"], &dst.ConversationLimit, 2147483647},
+			{list["max_time_range_d"], &dst.ConversationDays, 36500},
+			{messages["max_number_of_msg_per_conv"], &dst.MessagesPerConversation, 2147483647},
+			{messages["max_time_range_d"], &dst.MessageDays, 36500},
+		} {
+			if n, ok := phoneConfigInt(field.raw, -1, field.max); ok {
+				*field.out = n
+				changed = true
+			}
+		}
+	}
+	query(manualSync, &merged.V2ManualQuery)
+	query(autoSync, &merged.V2AutoQuery)
 	timeout := func(raw any, dst *int, units int) {
 		if value, ok := phoneTimeoutValue(raw, units); ok {
 			*dst, changed = value, true

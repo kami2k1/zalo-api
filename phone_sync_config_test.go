@@ -185,3 +185,30 @@ func TestPhoneSyncConfigResetDoesNotLeakAcrossAccounts(t *testing.T) {
 		t.Fatalf("account reset retained old account flags: %+v", got)
 	}
 }
+
+func TestPhoneSyncRemotePreparationRanges(t *testing.T) {
+	c := &Client{}
+	c.session.PhoneSync = &PhoneSyncConfig{V2Enabled: true}
+	if p := c.PhoneSyncConfig(); p.V2ManualQuery.ConversationLimit != -1 || p.V2AutoQuery.MessagesPerConversation != -1 {
+		t.Fatal("old session must not disable sync")
+	}
+	c.ingestPhoneSyncConfig(map[string]any{"settings": map[string]any{"features": map[string]any{"sync_2_pc": map[string]any{
+		"manual_sync": map[string]any{
+			"sync_conv_list":         map[string]any{"max_number_of_conv": "2500", "max_time_range_d": float64(90)},
+			"sync_all_remaining_msg": map[string]any{"max_number_of_msg_per_conv": json.Number("12000"), "max_time_range_d": "30"},
+		},
+		"auto_sync": map[string]any{"sync_conv_list": map[string]any{"max_number_of_conv": 0, "max_time_range_d": -9}},
+	}}}})
+	p := c.PhoneSyncConfig()
+	if p.V2ManualQuery != (PhoneSyncQuery{Configured: true, ConversationLimit: 2500, ConversationDays: 90, MessagesPerConversation: 12000, MessageDays: 30}) || p.V2AutoQuery.ConversationLimit != 0 || p.V2AutoQuery.ConversationDays != -1 || p.V2AutoQuery.MessagesPerConversation != -1 {
+		t.Fatalf("mixed source flags %+v", p)
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted PhoneSyncConfig
+	if err := json.Unmarshal(raw, &persisted); err != nil || persisted.withTimeoutDefaults() != p {
+		t.Fatal("query limits lost on session reload")
+	}
+}

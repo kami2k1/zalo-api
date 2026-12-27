@@ -92,15 +92,33 @@ func parseSocketReply(cmd uint16, payload []byte) (socketRequest, socketResult, 
 	var code int
 	var message string
 	var lastData json.RawMessage
+	syncCommand := cmd == ws.CmdSyncMessageRequest || cmd == ws.CmdSyncMessageAckDelete || cmd == ws.CmdSyncMessageMobileWakeUp
+	var statusErr error
 	// Transport wrapper, optional stringified response, request envelope.
 	for depth := 0; depth < 3; depth++ {
 		payload = replyObject(payload)
 		var envelope socketReply
-		if payload == nil || json.Unmarshal(payload, &envelope) != nil {
+		if payload == nil {
 			break
 		}
-		if code == 0 {
-			code, message = envelope.code(), envelope.ErrorMessage
+		if syncCommand {
+			// A matching reqId can carry a rejection alongside data. Inspect
+			// every layer, including this envelope, before resolving the RPC.
+			var status syncSocketReply
+			if json.Unmarshal(payload, &status) != nil {
+				break
+			}
+			envelope.ReqID, envelope.Data = status.ReqID, status.Data
+			if code == 0 && statusErr == nil {
+				code, message, statusErr = status.status()
+			}
+		} else {
+			if json.Unmarshal(payload, &envelope) != nil {
+				break
+			}
+			if code == 0 {
+				code, message = envelope.code(), envelope.ErrorMessage
+			}
 		}
 		if len(envelope.Data) > 0 {
 			lastData = append(json.RawMessage(nil), envelope.Data...)
@@ -129,10 +147,12 @@ func parseSocketReply(cmd uint16, payload []byte) (socketRequest, socketResult, 
 		// Sync's request, disposal and wake-up replies may carry a nested
 		// status below reqId. A successful outer delivery alone must not
 		// start a confirmation wait or mark a rejected disposal complete.
-		if code == 0 && (cmd == ws.CmdSyncMessageRequest || cmd == ws.CmdSyncMessageAckDelete || cmd == ws.CmdSyncMessageMobileWakeUp) {
-			code, message = syncReplyStatus(result.data)
+		if code == 0 && statusErr == nil && syncCommand {
+			code, message, statusErr = syncReplyStatus(envelope.Data)
 		}
-		if code != 0 {
+		if statusErr != nil {
+			result.err = statusErr
+		} else if code != 0 {
 			result.err = &APIError{ServiceCode: int(cmd), ErrorCode: code, Message: message, Data: result.data}
 		}
 		return key, result, true
@@ -151,25 +171,53 @@ func parseSocketReply(cmd uint16, payload []byte) (socketRequest, socketResult, 
 	return socketRequest{}, socketResult{}, false
 }
 
-func syncReplyStatus(raw json.RawMessage) (int, string) {
-	for range 4 {
-		var status struct {
-			socketReply
-			Code    int    `json:"code"`
-			Message string `json:"message"`
+type syncSocketReply struct {
+	ReqID        model.ID        `json:"reqId"`
+	Data         json.RawMessage `json:"data"`
+	ErrorCode    model.ID        `json:"error_code"`
+	AltCode      model.ID        `json:"errorCode"`
+	Code         model.ID        `json:"code"`
+	Error        model.ID        `json:"error"`
+	Err          model.ID        `json:"err"`
+	ErrorMessage string          `json:"error_message"`
+	Message      string          `json:"message"`
+}
+
+func (r syncSocketReply) status() (int, string, error) {
+	for _, raw := range []model.ID{r.ErrorCode, r.AltCode, r.Error, r.Err, r.Code} {
+		if raw == "" {
+			continue
 		}
-		if json.Unmarshal(replyObject(raw), &status) != nil {
+		n, err := strconv.Atoi(raw.String())
+		if err != nil {
+			return 0, "", errors.New("zalo: invalid sync reply status")
+		}
+		if n != 0 {
+			if r.ErrorMessage != "" {
+				return n, r.ErrorMessage, nil
+			}
+			return n, r.Message, nil
+		}
+	}
+	return 0, "", nil
+}
+
+func syncReplyStatus(raw json.RawMessage) (int, string, error) {
+	for range 4 {
+		obj := replyObject(raw)
+		if obj == nil {
 			break
 		}
-		if code := status.code(); code != 0 {
-			return code, status.ErrorMessage
+		var status syncSocketReply
+		if json.Unmarshal(obj, &status) != nil {
+			return 0, "", errors.New("zalo: invalid sync response envelope")
 		}
-		if status.Code != 0 {
-			return status.Code, status.Message
+		if code, message, err := status.status(); code != 0 || err != nil {
+			return code, message, err
 		}
 		raw = status.Data
 	}
-	return 0, ""
+	return 0, "", nil
 }
 
 func isSignalRequest(cmd uint16) bool {

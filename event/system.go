@@ -58,14 +58,16 @@ type SyncV2Scope struct {
 
 // SyncV2UploadBatch represents a transfer_sync2/upload_batch payload.
 type SyncV2UploadBatch struct {
-	SyncID    string        `json:"syncId,omitempty"`
-	Idx       int           `json:"idx,omitempty"`
-	IsLast    bool          `json:"isLast,omitempty"`
-	Err       int           `json:"err,omitempty"`
-	BatchType any           `json:"batchType,omitempty"`
-	MsgURL    string        `json:"msgUrl,omitempty"`
-	URL       string        `json:"url,omitempty"`
-	Scopes    []SyncV2Scope `json:"scopes,omitempty"`
+	SyncID      string        `json:"syncId,omitempty"`
+	Idx         int           `json:"idx,omitempty"`
+	TotalChunks int           `json:"totalChunks,omitempty"`
+	ErrorCode   int           `json:"errorCode,omitempty"`
+	IsLast      bool          `json:"isLast,omitempty"`
+	Err         int           `json:"err,omitempty"`
+	BatchType   any           `json:"batchType,omitempty"`
+	MsgURL      string        `json:"msgUrl,omitempty"`
+	URL         string        `json:"url,omitempty"`
+	Scopes      []SyncV2Scope `json:"scopes,omitempty"`
 }
 
 // SyncV2TransferStatus represents a transfer_sync2/transfer_status payload.
