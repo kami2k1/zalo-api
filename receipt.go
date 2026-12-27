@@ -11,6 +11,7 @@ import (
 // ReceiptConfig follows ack_seen. The zero value is the PC default
 // (v2_enable=true, v1_retry=false), including for older saved sessions.
 type ReceiptConfig struct {
+	GrayOtherDot  bool `json:"gray_other_dot,omitempty"`
 	TabSeenByTime bool `json:"tab_seen_by_time,omitempty"`
 	UseV1         bool `json:"use_v1,omitempty"`
 	RetryV1       bool `json:"retry_v1,omitempty"`
@@ -28,6 +29,12 @@ func (c *Client) ingestReceiptConfig(config map[string]any) {
 		features, _ := settings["features"].(map[string]any)
 		if features == nil {
 			continue
+		}
+		count, _ := features["conv_unread_count"].(map[string]any)
+		if flag, ok := serverConfigInt(count["apply_gray_dot_others_tab"], 0, 1); ok {
+			c.mu.Lock()
+			c.session.Receipts.GrayOtherDot = flag == 1
+			c.mu.Unlock()
 		}
 		subtab, _ := features["unread_sub_chat_tab"].(map[string]any)
 		if mask, ok := serverConfigInt(subtab["enable_seen_by_ts"], 0, 1<<31-1); ok {

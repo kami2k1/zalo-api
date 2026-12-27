@@ -1127,10 +1127,19 @@ func (s *SettingService) SendFeedback(ctx context.Context, payload map[string]an
 }
 
 func (s *SettingService) ListRecentSearch(ctx context.Context) (json.RawMessage, error) {
+	return s.ListRecentSearchAt(ctx, 0)
+}
+
+// ListRecentSearchAt requests changes relative to a server-issued version.
+// It is independent of the version of locally cached UI data.
+func (s *SettingService) ListRecentSearchAt(ctx context.Context, version int64) (json.RawMessage, error) {
+	if version < 0 {
+		return nil, errors.New("zalo: negative recent search version")
+	}
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: setting service is unavailable")
 	}
-	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainRecentSearch, "/api/recentsearch/list", 12125, map[string]any{"version": 0, "imei": identityIMEI(s.client)}, nil)
+	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainRecentSearch, "/api/recentsearch/list", 12125, map[string]any{"version": version, "imei": identityIMEI(s.client)}, nil)
 	if err != nil {
 		return nil, err
 	}

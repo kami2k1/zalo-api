@@ -7,7 +7,7 @@ import (
 
 func TestChatDisplayDefaultsPartialUpdatesAndRestore(t *testing.T) {
 	c := &Client{}
-	want := ChatDisplayConfig{SuggestedStickers: 9, SuggestionDebounceMS: 250, MaxGroupSeen: 20, CommunityEnabled: true, CommunityThreshold: 100}
+	want := ChatDisplayConfig{RecentSearchContactLimit: 5, RecentSearchKeywordLimit: 5, SuggestedStickers: 9, SuggestionDebounceMS: 250, MaxGroupSeen: 20, CommunityEnabled: true, CommunityThreshold: 100}
 	if c.ChatDisplayConfig() != want || (*Client)(nil).ChatDisplayConfig() != want {
 		t.Fatal("unexpected PC defaults")
 	}
@@ -20,7 +20,7 @@ func TestChatDisplayDefaultsPartialUpdatesAndRestore(t *testing.T) {
 		c.ingestServerInfoConfig(data)
 	}
 	read(`{"settings":{"features":{"sticker_post_typing":{"debounce":"370"},"shortcut_suggest_config":{"sticker_display":6},"group_privacy":{"community":{"grouptype_threshold":90}}}},"setttings":{"features":{"sticker_suggest_delay":88,"shortcut_suggest_config":{"sticker_display":3},"max_member_group_show_seen":"50","group_privacy":{"community":{"enable":0}}}}}`)
-	want = ChatDisplayConfig{SuggestedStickers: 3, SuggestionDebounceMS: 370, MaxGroupSeen: 50, CommunityThreshold: 90}
+	want = ChatDisplayConfig{RecentSearchContactLimit: 5, RecentSearchKeywordLimit: 5, SuggestedStickers: 3, SuggestionDebounceMS: 370, MaxGroupSeen: 50, CommunityThreshold: 90}
 	if got := c.ChatDisplayConfig(); got != want {
 		t.Fatalf("combined config %+v", got)
 	}

@@ -3,17 +3,21 @@ package zalo
 // ChatDisplayConfig is a per-account copy of the renderer's input and
 // group status settings. Zero is a valid sticker limit and debounce delay.
 type ChatDisplayConfig struct {
-	SuggestedStickers    int  `json:"suggested_stickers"`
-	SuggestionDebounceMS int  `json:"suggestion_debounce_ms"`
-	MaxGroupSeen         int  `json:"max_group_seen"`
-	CommunityEnabled     bool `json:"community_enabled"`
-	CommunityThreshold   int  `json:"community_threshold"`
+	RecentSearchSync         bool `json:"recent_search_sync,omitempty"`
+	RecentSearchContactLimit int  `json:"recent_search_contact_limit"`
+	RecentSearchKeywordLimit int  `json:"recent_search_keyword_limit"`
+	RecentSearchConfigured   bool `json:"recent_search_configured,omitempty"`
+	SuggestedStickers        int  `json:"suggested_stickers"`
+	SuggestionDebounceMS     int  `json:"suggestion_debounce_ms"`
+	MaxGroupSeen             int  `json:"max_group_seen"`
+	CommunityEnabled         bool `json:"community_enabled"`
+	CommunityThreshold       int  `json:"community_threshold"`
 }
 
 func defaultChatDisplayConfig() ChatDisplayConfig {
 	// The active composer uses sticker_post_typing.debounce (211001),
 	// independently of the older sticker_suggest_delay setting.
-	return ChatDisplayConfig{SuggestedStickers: 9, SuggestionDebounceMS: 250,
+	return ChatDisplayConfig{RecentSearchContactLimit: 5, RecentSearchKeywordLimit: 5, SuggestedStickers: 9, SuggestionDebounceMS: 250,
 		MaxGroupSeen: 20, CommunityEnabled: true, CommunityThreshold: 100}
 }
 
@@ -21,6 +25,14 @@ func (v ChatDisplayConfig) normalized() ChatDisplayConfig {
 	d := defaultChatDisplayConfig()
 	if v == (ChatDisplayConfig{}) {
 		return d
+	}
+	// Existing session files predate the recent-search limits. An explicit
+	// zero in an updated account's configuration hides that list.
+	if (!v.RecentSearchConfigured && v.RecentSearchContactLimit == 0) || v.RecentSearchContactLimit < 0 || v.RecentSearchContactLimit > 1000 {
+		v.RecentSearchContactLimit = d.RecentSearchContactLimit
+	}
+	if (!v.RecentSearchConfigured && v.RecentSearchKeywordLimit == 0) || v.RecentSearchKeywordLimit < 0 || v.RecentSearchKeywordLimit > 1000 {
+		v.RecentSearchKeywordLimit = d.RecentSearchKeywordLimit
 	}
 	if v.CommunityThreshold < 2 || v.CommunityThreshold > 1000000 {
 		v.CommunityThreshold = d.CommunityThreshold
@@ -55,6 +67,20 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 	for _, key := range []string{"settings", "setttings"} {
 		settings, _ := config[key].(map[string]any)
 		features, _ := settings["features"].(map[string]any)
+		// Renderer 334771-80 applies these controls. enable_kw is not
+		// assigned by this loader and stays disabled in this PC release.
+		recent, _ := features["sync_recent_search"].(map[string]any)
+		if b, ok := parseServerConfigBool(recent["enable_sync"]); ok {
+			v.RecentSearchSync = b
+		}
+		if n, ok := serverConfigInt(recent["num_item_db"], 0, 1000); ok {
+			v.RecentSearchContactLimit = n
+			v.RecentSearchConfigured = true
+		}
+		if n, ok := serverConfigInt(recent["num_item_kw"], 0, 1000); ok {
+			v.RecentSearchKeywordLimit = n
+			v.RecentSearchConfigured = true
+		}
 		shortcuts, _ := features["shortcut_suggest_config"].(map[string]any)
 		post, _ := features["sticker_post_typing"].(map[string]any)
 		privacy, _ := features["group_privacy"].(map[string]any)

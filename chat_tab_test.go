@@ -83,3 +83,16 @@ func TestChatTabSeenDecoding(t *testing.T) {
 		t.Errorf("lost decimal ID %+v", v)
 	}
 }
+
+func TestOtherTabDotColorUsesAccountConfig(t *testing.T) {
+	c := &Client{}
+	for _, tc := range []struct {
+		flag int
+		gray bool
+	}{{1, true}, {2, true}, {0, false}} {
+		c.ingestReceiptConfig(map[string]any{"setttings": map[string]any{"features": map[string]any{"conv_unread_count": map[string]any{"apply_gray_dot_others_tab": tc.flag}}}})
+		if c.ReceiptConfig().GrayOtherDot != tc.gray {
+			t.Fatalf("unexpected color for %d", tc.flag)
+		}
+	}
+}
