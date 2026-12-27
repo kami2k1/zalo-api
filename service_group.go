@@ -163,6 +163,7 @@ type GroupReactReq struct {
 	ClientID int64
 }
 
+// ReactInfos contains reaction envelope IDs, not target message IDs.
 type GroupReactReceiptReq struct {
 	GroupID    model.ID
 	ReactInfos any
@@ -926,7 +927,14 @@ func (s *GroupService) ReactDelivered(ctx context.Context, req GroupReactReceipt
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	payload := map[string]any{"reactInfos": req.ReactInfos, "grid": req.GroupID.StripGroupPrefix()}
+	if err := requireGroupID(req.GroupID); err != nil {
+		return nil, err
+	}
+	ids, err := reactionEnvelopeIDs(req.ReactInfos)
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]any{"msg_ids": ids, "grid": req.GroupID.StripGroupPrefix(), "imei": identityIMEI(s.client)}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainReaction, "/api/group/react_delivered", 12424, payload, nil)
 	if err != nil {
 		return nil, err
@@ -941,7 +949,14 @@ func (s *GroupService) ReactSeen(ctx context.Context, req GroupReactReceiptReq) 
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
-	payload := map[string]any{"reactInfos": req.ReactInfos, "grid": req.GroupID.StripGroupPrefix()}
+	if err := requireGroupID(req.GroupID); err != nil {
+		return nil, err
+	}
+	ids, err := reactionEnvelopeIDs(req.ReactInfos)
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]any{"seenInfos": []map[string]any{{"groupId": req.GroupID.StripGroupPrefix(), "msgIds": ids}}, "imei": identityIMEI(s.client)}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainReaction, "/api/group/react_seen", 12449, payload, nil)
 	if err != nil {
 		return nil, err
@@ -952,25 +967,45 @@ func (s *GroupService) ReactSeen(ctx context.Context, req GroupReactReceiptReq) 
 	return env.Data, nil
 }
 
+// GetStatus fetches group receipt cursors for known members. The message
+// identifiers are only for correlating the result on the caller's side.
+// Call GetMemberStatus directly when a roster is already available.
 func (s *GroupService) GetStatus(ctx context.Context, groupID model.ID, msgID model.ID, cliMsgID string) (*model.MsgStatus, error) {
-	if s == nil || s.client == nil {
-		return nil, errors.New("zalo: group service is unavailable")
-	}
-	paramJSON, err := json.Marshal(map[string]any{
-		"data": []map[string]any{{"tId": groupID.StripGroupPrefix(), "ids": []string{msgID.String()}}},
-	})
+	info, err := s.GetInfo(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]any{"param": string(paramJSON)}
-	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/getStatusMsg", 12017, payload, nil)
-	if err != nil {
-		return nil, err
+	if info == nil || info.GroupID.StripGroupPrefix() != groupID.StripGroupPrefix() {
+		return nil, errors.New("zalo: missing or mismatched group roster")
 	}
-	if err := checkEnvelope(env, 12017); err != nil {
-		return nil, err
+	ids := receiptRoster(info, s.client.SelfID())
+	if len(ids) == 0 {
+		return nil, errors.New("zalo: no other members available for group receipts")
 	}
-	return &model.MsgStatus{MsgID: msgID, Raw: append(json.RawMessage(nil), env.Data...)}, nil
+	var data json.RawMessage
+	var all []json.RawMessage
+	for part := range slices.Chunk(ids, 100) {
+		data, err = s.GetMemberStatus(ctx, groupID, part)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 100 {
+			var page struct {
+				StatusInfos []json.RawMessage `json:"statusInfos"`
+			}
+			if err = json.Unmarshal(data, &page); err != nil {
+				return nil, err
+			}
+			all = append(all, page.StatusInfos...)
+		}
+	}
+	if len(ids) > 100 {
+		data, err = json.Marshal(map[string]any{"statusInfos": all})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &model.MsgStatus{MsgID: msgID, Raw: data}, nil
 }
 
 func (s *GroupService) GetHistory(ctx context.Context, groupID model.ID, lastMsgID string, num int) (json.RawMessage, error) {

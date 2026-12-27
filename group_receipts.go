@@ -39,3 +39,32 @@ func (s *GroupService) GetMemberStatus(ctx context.Context, group model.ID, memb
 	}
 	return env.Data, nil
 }
+
+func receiptRoster(info *model.GroupInfo, self model.ID) []model.ID {
+	var ids []model.ID
+	seen := map[model.ID]bool{}
+	add := func(id model.ID) {
+		if id.IsEmpty() || id == "0" || id == self || seen[id] {
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	for _, id := range info.MemberIDs {
+		add(id)
+	}
+	for _, member := range info.CurrentMems {
+		add(member.UID)
+	}
+	if len(ids) == 0 {
+		var raw struct {
+			TopMember []model.MiniProfile `json:"topMember"`
+		}
+		if json.Unmarshal(info.Raw, &raw) == nil {
+			for _, member := range raw.TopMember {
+				add(member.UID)
+			}
+		}
+	}
+	return ids
+}

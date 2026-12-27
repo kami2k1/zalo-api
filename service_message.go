@@ -211,13 +211,18 @@ type ReactReq struct {
 	ClientID int64
 }
 
+// ReactInfos contains reaction envelope IDs, never the IDs of the messages
+// that received the reactions. SenderID is the peer for ReactSeen.
 type ReactReceiptReq struct {
 	SenderID   model.ID
 	ReactInfos any
 }
 
 type LastSeenReactReq struct {
+	// Deprecated: use UserIDs. A legacy list still selects direct chats.
 	ReactInfos any
+	GroupIDs   []model.ID
+	UserIDs    []model.ID
 }
 
 type MessageService struct {
@@ -1162,7 +1167,11 @@ func (s *MessageService) ReactDelivered(ctx context.Context, req ReactReceiptReq
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
-	payload := requestPayload{"reactInfos": req.ReactInfos, "senderId": req.SenderID}
+	ids, err := reactionEnvelopeIDs(req.ReactInfos)
+	if err != nil {
+		return nil, err
+	}
+	payload := requestPayload{"msg_ids": ids, "imei": identityIMEI(s.client)}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainReaction, "/api/message/react_delivered", 12423, payload, nil)
 	if err != nil {
 		return nil, err
@@ -1177,7 +1186,14 @@ func (s *MessageService) ReactSeen(ctx context.Context, req ReactReceiptReq) (js
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
-	payload := requestPayload{"reactInfos": req.ReactInfos, "senderId": req.SenderID}
+	ids, err := reactionEnvelopeIDs(req.ReactInfos)
+	if err != nil {
+		return nil, err
+	}
+	if req.SenderID.IsEmpty() || req.SenderID == "0" {
+		return nil, errors.New("zalo: missing reaction peer")
+	}
+	payload := requestPayload{"seenInfos": []map[string]any{{"uid": req.SenderID, "msgIds": ids}}, "imei": identityIMEI(s.client)}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainReaction, "/api/message/react_seen", 12448, payload, nil)
 	if err != nil {
 		return nil, err
@@ -1192,7 +1208,27 @@ func (s *MessageService) GetLastSeenReact(ctx context.Context, req LastSeenReact
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
-	payload := requestPayload{"reactInfos": req.ReactInfos, "group": []string{}, "oneone": req.ReactInfos}
+	users := req.UserIDs
+	if req.ReactInfos != nil {
+		if len(users) != 0 {
+			return nil, errors.New("zalo: specify one list of direct chats")
+		}
+		var err error
+		if users, err = reactionEnvelopeIDs(req.ReactInfos); err != nil {
+			return nil, err
+		}
+	}
+	for _, id := range req.GroupIDs {
+		if err := requireGroupID(id); err != nil {
+			return nil, err
+		}
+	}
+	for _, id := range users {
+		if id.IsEmpty() || id == "0" {
+			return nil, errors.New("zalo: invalid reaction peer")
+		}
+	}
+	payload := requestPayload{"group": model.StripGroupIDs(req.GroupIDs), "oneone": model.StringsFromIDs(users)}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainReaction, "/api/react/gLastSn", 12450, payload, nil)
 	if err != nil {
 		return nil, err
