@@ -764,19 +764,31 @@ func buildGroupDeleteItems(req GroupDeleteMsgReq, grid model.ID, selfID model.ID
 }
 
 func (s *GroupService) DeleteConversation(ctx context.Context, groupID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error) {
+	return s.DeleteConversationWithIDs(ctx, groupID, lastMsgID, lastMsgID, onlyMe)
+}
+
+// DeleteConversationWithIDs preserves the separate client and global IDs used
+// by the official desktop delete-conversation request.
+func (s *GroupService) DeleteConversationWithIDs(ctx context.Context, groupID model.ID, cliMsgID, globalMsgID string, onlyMe int) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: group service is unavailable")
 	}
 	if err := requireGroupID(groupID); err != nil {
 		return nil, err
 	}
+	if cliMsgID == "" {
+		cliMsgID = globalMsgID
+	}
+	if globalMsgID == "" {
+		globalMsgID = cliMsgID
+	}
 	imei, _, _, _ := s.client.http.Identity()
-	converJSON, err := json.Marshal(map[string]any{"ownerId": s.client.SelfID(), "globalMsgId": lastMsgID})
+	converJSON, err := json.Marshal(map[string]any{"ownerId": s.client.SelfID(), "globalMsgId": globalMsgID})
 	if err != nil {
 		return nil, err
 	}
 	payload := map[string]any{
-		"grid": groupID.StripGroupPrefix(), "cliMsgId": lastMsgID,
+		"grid": groupID.StripGroupPrefix(), "cliMsgId": cliMsgID,
 		"onlyMe": onlyMe, "imei": imei, "conver": string(converJSON),
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainGroup, "/api/group/deleteconver", 11835, payload, nil)

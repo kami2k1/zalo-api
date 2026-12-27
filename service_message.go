@@ -939,16 +939,29 @@ func buildDirectDeleteItems(req DeleteMsgReq, target model.ID, selfID model.ID) 
 }
 
 func (s *MessageService) DeleteConversation(ctx context.Context, toUID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error) {
+	return s.DeleteConversationWithIDs(ctx, toUID, lastMsgID, lastMsgID, onlyMe)
+}
+
+// DeleteConversationWithIDs keeps the client and server message identifiers
+// separate. The desktop client sends both values in objDel and the server uses
+// globalMsgId as the conversation watermark.
+func (s *MessageService) DeleteConversationWithIDs(ctx context.Context, toUID model.ID, cliMsgID, globalMsgID string, onlyMe int) (json.RawMessage, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
 	}
+	if cliMsgID == "" {
+		cliMsgID = globalMsgID
+	}
+	if globalMsgID == "" {
+		globalMsgID = cliMsgID
+	}
 	imei, _, _, _ := s.client.http.Identity()
-	converJSON, err := json.Marshal(map[string]any{"ownerId": s.client.SelfID(), "globalMsgId": lastMsgID})
+	converJSON, err := json.Marshal(map[string]any{"ownerId": s.client.SelfID(), "globalMsgId": globalMsgID})
 	if err != nil {
 		return nil, err
 	}
 	payload := requestPayload{
-		"toid": s.resolveTargetUID(toUID), "cliMsgId": lastMsgID, "onlyMe": onlyMe,
+		"toid": s.resolveTargetUID(toUID), "cliMsgId": cliMsgID, "onlyMe": onlyMe,
 		"imei": imei, "conver": string(converJSON),
 	}
 	env, err := s.client.http.SessionPostCommand(ctx, endpoints.DomainChat, "/api/message/deleteconver", 11778, payload, nil)
