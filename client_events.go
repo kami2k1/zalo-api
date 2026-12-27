@@ -528,13 +528,13 @@ func (c *Client) dispatchReadEvent(raw json.RawMessage, group bool, seen bool) {
 	if r.Seen {
 		_ = c.Handle.Dispatch(c.currentEventContext(), event.Seen{
 			MsgID: r.MsgID, CliMsgID: r.CliMsgID, ConvID: r.ConvID, IsGroup: r.IsGroup,
-			SeenUIDs: r.UIDs, Timestamp: r.Timestamp, Raw: append(json.RawMessage(nil), raw...),
+			SeenUIDs: r.UIDs, GlobalOnly: r.GlobalOnly, Timestamp: r.Timestamp, Raw: append(json.RawMessage(nil), raw...),
 		})
 		return
 	}
 	_ = c.Handle.Dispatch(c.currentEventContext(), event.Delivered{
 		MsgID: r.MsgID, CliMsgID: r.CliMsgID, ConvID: r.ConvID, IsGroup: r.IsGroup,
-		DeliveredUIDs: r.UIDs, Timestamp: r.Timestamp, Raw: append(json.RawMessage(nil), raw...),
+		DeliveredUIDs: r.UIDs, GlobalOnly: r.GlobalOnly, Timestamp: r.Timestamp, Raw: append(json.RawMessage(nil), raw...),
 	})
 }
 
@@ -544,6 +544,7 @@ type MessageReceipt struct {
 	MsgID, ConvID model.ID
 	CliMsgID      string
 	IsGroup, Seen bool
+	GlobalOnly    bool
 	UIDs          []model.ID
 	Timestamp     int64
 }
@@ -582,8 +583,20 @@ func DecodeMessageReceipt(raw json.RawMessage, selfID model.ID, group, seen bool
 	isGroup := group || parseWireBoolJSON(item.IsGroup) || hasGroupID || strings.HasPrefix(item.ConvID.String(), "g")
 	isSeen := seen || parseWireBoolJSON(item.SeenFlag) || len(item.UIDs) > 0
 
-	// Filter 1-on-1 self-echo deliveries (compact-app-pc.pretty.js:605704).
-	if !isGroup && !isSeen && !selfID.IsEmpty() && len(item.DeliveredUIDs) == 1 && item.DeliveredUIDs[0] == selfID {
+	// The account's own device can acknowledge a message. Its receipt does
+	// not show that another participant read or received our outgoing text.
+	filterPeers := func(ids []model.ID) []model.ID {
+		out := ids[:0]
+		for _, id := range ids {
+			if !id.IsEmpty() && id != "0" && (selfID.IsEmpty() || strings.TrimPrefix(id.String(), "u") != strings.TrimPrefix(selfID.String(), "u")) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	hadReaders, hadRecipients := len(item.UIDs) > 0, len(item.DeliveredUIDs) > 0
+	item.UIDs, item.DeliveredUIDs = filterPeers(item.UIDs), filterPeers(item.DeliveredUIDs)
+	if (isSeen && hadReaders && len(item.UIDs) == 0) || (!hadReaders && hadRecipients && len(item.DeliveredUIDs) == 0) {
 		return MessageReceipt{}, false
 	}
 
@@ -632,6 +645,13 @@ func DecodeMessageReceipt(raw json.RawMessage, selfID model.ID, group, seen bool
 		return MessageReceipt{}, false
 	}
 	r := MessageReceipt{MsgID: msgID, CliMsgID: item.CliMsgID.String(), ConvID: convID, IsGroup: isGroup, Seen: isSeen, Timestamp: ts, UIDs: item.DeliveredUIDs}
+	r.GlobalOnly = (item.MsgID.IsEmpty() || item.MsgID == "0") && !msgID.IsEmpty() && msgID != "0"
+	if r.MsgID == "0" {
+		r.MsgID = ""
+	}
+	if r.CliMsgID == "0" {
+		r.CliMsgID = ""
+	}
 	if isSeen {
 		seenUIDs := item.UIDs
 		if len(seenUIDs) == 0 && len(item.DeliveredUIDs) > 0 {

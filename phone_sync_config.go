@@ -1,7 +1,13 @@
 package zalo
 
-// PhoneSyncConfig contains only the server feature flags used to choose the
-// phone message-sync protocol. The EnabledSet fields distinguish an explicit
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+
+// PhoneSyncConfig contains server feature flags and per-stage timeouts for
+// phone message sync. The EnabledSet fields distinguish an explicit
 // server decision from a session that has not received the corresponding flag.
 type PhoneSyncConfig struct {
 	LegacyEnabled           bool `json:"legacy_enabled"`
@@ -14,6 +20,11 @@ type PhoneSyncConfig struct {
 	V2EnabledSet            bool `json:"v2_enabled_set"`
 	V2SettingEnabled        bool `json:"v2_setting_enabled"`
 	V2AutoSyncEnabled       bool `json:"v2_auto_sync_enabled"`
+	LegacyConfirmSeconds    int  `json:"legacy_confirm_seconds,omitempty"`
+	LegacyWaitDBSeconds     int  `json:"legacy_wait_db_seconds,omitempty"`
+	V2ManualConfirmMS       int  `json:"v2_manual_confirm_ms,omitempty"`
+	V2AutoConfirmMS         int  `json:"v2_auto_confirm_ms,omitempty"`
+	V2PausedMS              int  `json:"v2_paused_ms,omitempty"`
 }
 
 func defaultPhoneSyncConfig() PhoneSyncConfig {
@@ -25,6 +36,11 @@ func defaultPhoneSyncConfig() PhoneSyncConfig {
 		LegacyOverQueueEnabled:  true,
 		V2SettingEnabled:        true,
 		V2AutoSyncEnabled:       true,
+		LegacyConfirmSeconds:    180,
+		LegacyWaitDBSeconds:     600,
+		V2ManualConfirmMS:       600000,
+		V2AutoConfirmMS:         600000,
+		V2PausedMS:              600000,
 	}
 }
 
@@ -42,7 +58,52 @@ func (c *Client) PhoneSyncConfig() PhoneSyncConfig {
 	if c.session.PhoneSync == nil {
 		return defaultPhoneSyncConfig()
 	}
-	return *c.session.PhoneSync
+	return c.session.PhoneSync.withTimeoutDefaults()
+}
+
+// Sessions saved before timeouts were persisted contain zeros. Bound server
+// values before converting to time.Duration, including after a cache reload.
+func (p PhoneSyncConfig) withTimeoutDefaults() PhoneSyncConfig {
+	d := defaultPhoneSyncConfig()
+	for _, v := range []struct {
+		field           *int
+		fallback, units int
+	}{
+		{&p.LegacyConfirmSeconds, d.LegacyConfirmSeconds, 1},
+		{&p.LegacyWaitDBSeconds, d.LegacyWaitDBSeconds, 1},
+		{&p.V2ManualConfirmMS, d.V2ManualConfirmMS, 1000},
+		{&p.V2AutoConfirmMS, d.V2AutoConfirmMS, 1000},
+		{&p.V2PausedMS, d.V2PausedMS, 1000},
+	} {
+		if *v.field < v.units || *v.field > 86400*v.units {
+			*v.field = v.fallback
+		}
+	}
+	return p
+}
+
+func phoneTimeoutValue(raw any, units int) (int, bool) {
+	var n int
+	switch v := raw.(type) {
+	case int:
+		n = v
+	case float64:
+		n = int(v)
+		if float64(n) != v {
+			return 0, false
+		}
+	case json.Number:
+		return phoneTimeoutValue(v.String(), units)
+	case string:
+		var err error
+		n, err = strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	return n, n >= units && n <= 86400*units
 }
 
 func clonePhoneSyncConfig(config *PhoneSyncConfig) *PhoneSyncConfig {
@@ -88,7 +149,7 @@ func (c *Client) ingestPhoneSyncConfig(config map[string]any) {
 	defer c.mu.Unlock()
 	merged := defaultPhoneSyncConfig()
 	if c.session.PhoneSync != nil {
-		merged = *c.session.PhoneSync
+		merged = c.session.PhoneSync.withTimeoutDefaults()
 	}
 	changed := false
 	apply := func(raw any, dst *bool, present *bool) {
@@ -109,6 +170,17 @@ func (c *Client) ingestPhoneSyncConfig(config map[string]any) {
 	apply(v2["enable_on_sync_source_setting"], &merged.V2SettingEnabled, nil)
 	autoSync, _ := v2["auto_sync"].(map[string]any)
 	apply(autoSync["enable"], &merged.V2AutoSyncEnabled, nil)
+	manualSync, _ := v2["manual_sync"].(map[string]any)
+	timeout := func(raw any, dst *int, units int) {
+		if value, ok := phoneTimeoutValue(raw, units); ok {
+			*dst, changed = value, true
+		}
+	}
+	timeout(legacy["cfTimeout"], &merged.LegacyConfirmSeconds, 1)
+	timeout(legacy["waitDbTimeout"], &merged.LegacyWaitDBSeconds, 1)
+	timeout(manualSync["awaiting_mobile_timeout_ms"], &merged.V2ManualConfirmMS, 1000)
+	timeout(autoSync["awaiting_mobile_timeout_ms"], &merged.V2AutoConfirmMS, 1000)
+	timeout(v2["sync_paused_timeout_ms"], &merged.V2PausedMS, 1000)
 	if changed {
 		// Replace rather than mutate a config already handed to a snapshot.
 		c.session.PhoneSync = &merged

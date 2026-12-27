@@ -12,11 +12,43 @@ import (
 func TestPhoneSyncConfigUnknownDefaults(t *testing.T) {
 	var c *Client
 	got := c.PhoneSyncConfig()
+	if got.LegacyConfirmSeconds != 180 || got.LegacyWaitDBSeconds != 600 || got.V2ManualConfirmMS != 600000 || got.V2AutoConfirmMS != 600000 || got.V2PausedMS != 600000 {
+		t.Fatalf("default sync timeouts differ from renderer: %+v", got)
+	}
 	if got.LegacyEnabledSet || got.V2EnabledSet || got.LegacyEnabled || got.V2Enabled {
 		t.Fatalf("missing config must not enable a protocol: %+v", got)
 	}
 	if !got.LegacyManualEnabled || !got.LegacyFirstLoginEnabled || !got.LegacyOverQueueEnabled || !got.V2SettingEnabled || !got.V2AutoSyncEnabled {
 		t.Fatalf("source defaults differ from upstream: %+v", got)
+	}
+}
+
+func TestPhoneSyncTimeoutsMergeWithOldSession(t *testing.T) {
+	c := &Client{}
+	c.session.PhoneSync = &PhoneSyncConfig{LegacyEnabledSet: true, LegacyEnabled: true}
+	if got := c.PhoneSyncConfig(); got.LegacyWaitDBSeconds != 600 || !got.LegacyEnabled {
+		t.Fatalf("old session: %+v", got)
+	}
+	c.ingestPhoneSyncConfig(map[string]any{"setttings": map[string]any{"features": map[string]any{
+		"cross_setting": map[string]any{"cfTimeout": "210", "waitDbTimeout": float64(900)},
+		"sync_2_pc": map[string]any{
+			"sync_paused_timeout_ms": json.Number("200000"),
+			"manual_sync":            map[string]any{"awaiting_mobile_timeout_ms": 300000},
+			"auto_sync":              map[string]any{"awaiting_mobile_timeout_ms": "500000"},
+		},
+	}}})
+	got := c.PhoneSyncConfig()
+	if got.LegacyConfirmSeconds != 210 || got.LegacyWaitDBSeconds != 900 || got.V2ManualConfirmMS != 300000 || got.V2AutoConfirmMS != 500000 || got.V2PausedMS != 200000 {
+		t.Fatalf("server policy: %+v", got)
+	}
+	for _, bad := range []any{nil, 0, -1, 0.5, 900.5, true, "bad", "9007199254740992"} {
+		c.ingestPhoneSyncConfig(map[string]any{"settings": map[string]any{"features": map[string]any{
+			"cross_setting": map[string]any{"cfTimeout": bad, "waitDbTimeout": bad},
+			"sync_2_pc":     map[string]any{"sync_paused_timeout_ms": bad},
+		}}})
+		if c.PhoneSyncConfig() != got {
+			t.Fatalf("invalid value %v lost valid timeouts", bad)
+		}
 	}
 }
 
@@ -98,7 +130,8 @@ func TestPhoneSyncConfigPersistAndSnapshotIsolation(t *testing.T) {
 	}
 	defer c.Close()
 	c.ingestServerInfoConfig(map[string]any{"settings": map[string]any{"features": map[string]any{
-		"sync_2_pc": map[string]any{"enable": true, "enable_on_sync_source_setting": false},
+		"sync_2_pc":     map[string]any{"enable": true, "enable_on_sync_source_setting": false, "sync_paused_timeout_ms": 120000},
+		"cross_setting": map[string]any{"cfTimeout": 330, "waitDbTimeout": 965},
 	}}})
 	want := c.PhoneSyncConfig()
 	snap := c.Session()

@@ -64,6 +64,7 @@ type Typing struct {
 
 type Delivered struct {
 	MsgID         model.ID        `json:"msgId"`
+	GlobalOnly    bool            `json:"globalOnly,omitempty"` // MsgID came from globalMsgId/realMsgId, not a conversation cursor.
 	CliMsgID      string          `json:"cliMsgId,omitempty"`
 	ConvID        model.ID        `json:"convId"`
 	IsGroup       bool            `json:"isGroup"`
@@ -73,13 +74,14 @@ type Delivered struct {
 }
 
 type Seen struct {
-	MsgID     model.ID        `json:"msgId"`
-	CliMsgID  string          `json:"cliMsgId,omitempty"`
-	ConvID    model.ID        `json:"convId"`
-	IsGroup   bool            `json:"isGroup"`
-	SeenUIDs  []model.ID      `json:"seenUids"`
-	Timestamp int64           `json:"ts,omitempty"`
-	Raw       json.RawMessage `json:"raw,omitempty"`
+	MsgID      model.ID        `json:"msgId"`
+	GlobalOnly bool            `json:"globalOnly,omitempty"` // Same ID space as Delivered.GlobalOnly.
+	CliMsgID   string          `json:"cliMsgId,omitempty"`
+	ConvID     model.ID        `json:"convId"`
+	IsGroup    bool            `json:"isGroup"`
+	SeenUIDs   []model.ID      `json:"seenUids"`
+	Timestamp  int64           `json:"ts,omitempty"`
+	Raw        json.RawMessage `json:"raw,omitempty"`
 }
 
 type ClearUnread struct {

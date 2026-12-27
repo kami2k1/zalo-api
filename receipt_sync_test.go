@@ -20,7 +20,7 @@ import (
 func TestDecodeMessageReceiptPreloadAndLive(t *testing.T) {
 	const id = "9007199254740993123"
 	group, ok := DecodeMessageReceipt(json.RawMessage(`{"msgId":"0","globalMsgId":9007199254740993123,"cliMsgId":87,"groupId":51,"seenUids":[42,"43"],"receiveAt":"18000","ts":17000}`), "11", false, false)
-	if !ok || !group.IsGroup || !group.Seen || group.ConvID != "51" || group.MsgID != id || group.CliMsgID != "87" ||
+	if !ok || !group.IsGroup || !group.Seen || !group.GlobalOnly || group.ConvID != "51" || group.MsgID != id || group.CliMsgID != "87" ||
 		group.Timestamp != 18000 || len(group.UIDs) != 2 || group.UIDs[0] != "42" || group.UIDs[1] != "43" {
 		t.Fatalf("bad group receipt: %+v", group)
 	}
@@ -29,6 +29,9 @@ func TestDecodeMessageReceiptPreloadAndLive(t *testing.T) {
 		t.Fatalf("bad direct receipt: %+v", direct)
 	}
 	for _, bad := range []string{
+		`{"msgId":"87","idTo":"51","isGroup":1,"seenUids":["11"]}`,
+		`{"msgId":"87","idTo":"51","seenUids":["u11","0"]}`,
+		`{"msgId":"87","idTo":"51","seenUids":["11"],"deliveredUids":["32"]}`,
 		`{"msgId":"87","deliveredUids":["11"]}`,
 		`{"msgId":"87","isGroup":1,"seenUids":["99"]}`,
 		`{"convId":"g22","seen":1}`,
@@ -37,6 +40,10 @@ func TestDecodeMessageReceiptPreloadAndLive(t *testing.T) {
 		if r, ok := DecodeMessageReceipt(json.RawMessage(bad), "11", false, false); ok {
 			t.Fatalf("misattributed receipt: %+v", r)
 		}
+	}
+	mixed, ok := DecodeMessageReceipt(json.RawMessage(`{"msgId":"88","groupId":"51","seenUids":["11","32","33"]}`), "11", true, true)
+	if !ok || mixed.GlobalOnly || len(mixed.UIDs) != 2 || mixed.UIDs[0] != "32" || mixed.UIDs[1] != "33" {
+		t.Fatalf("mixed receipt: %+v", mixed)
 	}
 }
 
