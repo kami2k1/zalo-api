@@ -35,12 +35,16 @@ type EventMember struct {
 }
 
 type GroupControl struct {
-	Type          GroupEventType  `json:"type"`
-	SubType       string          `json:"subType,omitempty"`
-	GroupID       model.ID        `json:"groupId"`
-	GroupName     string          `json:"groupName,omitempty"`
-	CreatorID     model.ID        `json:"creatorId,omitempty"`
-	SourceID      model.ID        `json:"sourceId,omitempty"`
+	Type      GroupEventType `json:"type"`
+	SubType   string         `json:"subType,omitempty"`
+	GroupID   model.ID       `json:"groupId"`
+	GroupName string         `json:"groupName,omitempty"`
+	CreatorID model.ID       `json:"creatorId,omitempty"`
+	SourceID  model.ID       `json:"sourceId,omitempty"`
+	// Version and GroupSetting belong to this individual control. Raw
+	// continues to contain the complete frame for existing consumers.
+	Version       model.ID        `json:"version,omitempty"`
+	GroupSetting  json.RawMessage `json:"groupSetting,omitempty"`
 	UpdateMembers []EventMember   `json:"updateMembers,omitempty"`
 	Timestamp     time.Time       `json:"timestamp"`
 	Raw           json.RawMessage `json:"raw,omitempty"`

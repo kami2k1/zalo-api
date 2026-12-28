@@ -1211,13 +1211,34 @@ func (c *Client) dispatchControlItem(ctx context.Context, frame ws.Frame, act st
 		ev.Action, ev.Type, ev.Raw = act, event.FriendEventType(act), raw
 		_ = c.Handle.Dispatch(ctx, ev)
 	case !item.GroupID.IsEmpty():
-		var ev event.GroupControl
-		if json.Unmarshal(parsedData, &ev) != nil {
+		// In this control, data.type can be the numeric group type. The
+		// action to dispatch is on the envelope, independently of that type.
+		var wire struct {
+			event.GroupControl
+			Type  json.RawMessage `json:"type"`
+			Time  json.RawMessage `json:"time"`
+			Stamp json.RawMessage `json:"timestamp"`
+		}
+		if json.Unmarshal(parsedData, &wire) != nil {
 			return false
 		}
+		ev := wire.GroupControl
 		ev.SubType, ev.Raw = act, raw
-		if ev.Type == "" {
+		if len(wire.Type) > 0 && wire.Type[0] == '"' {
+			_ = json.Unmarshal(wire.Type, &ev.Type)
+		}
+		if ev.Type == "" || act != "" && (actType == "group" || actType == "group_event" || actType == "gr") {
 			ev.Type = event.GroupEventType(act)
+		}
+		if act == "force" && actType == "update_setting" {
+			ev.Type = event.GroupSettingUpdate
+		}
+		if ms := parseWireInt64(wire.Time); ms > 0 {
+			ev.Timestamp = time.UnixMilli(ms)
+		} else if ms := parseWireInt64(wire.Stamp); ms > 0 {
+			ev.Timestamp = time.UnixMilli(ms)
+		} else if json.Unmarshal(wire.Stamp, &ev.Timestamp) != nil && timestampMS > 0 {
+			ev.Timestamp = time.UnixMilli(timestampMS)
 		}
 		_ = c.Handle.Dispatch(ctx, ev)
 	default:
