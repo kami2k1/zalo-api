@@ -9,6 +9,8 @@ type ChatDisplayConfig struct {
 	RecentSearchConfigured   bool `json:"recent_search_configured,omitempty"`
 	SuggestedStickers        int  `json:"suggested_stickers"`
 	SuggestionDebounceMS     int  `json:"suggestion_debounce_ms"`
+	MaxMemberMentionAll      int  `json:"max_member_mention_all"`
+	MentionAllConfigured     bool `json:"mention_all_configured,omitempty"`
 	MaxGroupSeen             int  `json:"max_group_seen"`
 	CommunityEnabled         bool `json:"community_enabled"`
 	CommunityThreshold       int  `json:"community_threshold"`
@@ -18,7 +20,7 @@ func defaultChatDisplayConfig() ChatDisplayConfig {
 	// The active composer uses sticker_post_typing.debounce (211001),
 	// independently of the older sticker_suggest_delay setting.
 	return ChatDisplayConfig{RecentSearchContactLimit: 5, RecentSearchKeywordLimit: 5, SuggestedStickers: 9, SuggestionDebounceMS: 250,
-		MaxGroupSeen: 20, CommunityEnabled: true, CommunityThreshold: 100}
+		MaxMemberMentionAll: 99, MaxGroupSeen: 20, CommunityEnabled: true, CommunityThreshold: 100}
 }
 
 func (v ChatDisplayConfig) normalized() ChatDisplayConfig {
@@ -36,6 +38,11 @@ func (v ChatDisplayConfig) normalized() ChatDisplayConfig {
 	}
 	if v.CommunityThreshold < 2 || v.CommunityThreshold > 1000000 {
 		v.CommunityThreshold = d.CommunityThreshold
+	}
+	// Older session files omit this setting. A supplied zero disables
+	// @All, including for the group owner and administrators.
+	if (!v.MentionAllConfigured && v.MaxMemberMentionAll == 0) || v.MaxMemberMentionAll < 0 || v.MaxMemberMentionAll > 1000000 {
+		v.MaxMemberMentionAll = d.MaxMemberMentionAll
 	}
 	if v.MaxGroupSeen < 0 || v.MaxGroupSeen > 1000000 {
 		v.MaxGroupSeen = d.MaxGroupSeen
@@ -90,6 +97,10 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 		}
 		if n, ok := serverConfigInt(post["debounce"], 0, 60000); ok {
 			v.SuggestionDebounceMS = n
+		}
+		if n, ok := serverConfigInt(features["max_member_mention_all"], 0, 1000000); ok {
+			v.MaxMemberMentionAll = n
+			v.MentionAllConfigured = true
 		}
 		if n, ok := serverConfigInt(features["max_member_group_show_seen"], 0, 1000000); ok {
 			v.MaxGroupSeen = n
