@@ -39,6 +39,10 @@ func TestPCRequestContracts(t *testing.T) {
 		cmd                         int
 		call                        func(*Client) error
 	}{
+		{"/api/gid/encrypt", "GET", `{"noiseUids":["9007199254740993"]}`, "", 12053, func(c *Client) error { return contractErr(c.Profile.EncryptGID(ctx, []model.ID{"9007199254740993"})) }},
+		{"/api/gid/decrypt", "GET", `{"globalUids":"[\"opaque-id\",\"9007199254740993\"]"}`, "", 12054, func(c *Client) error {
+			return contractErr(c.Profile.DecryptGID(ctx, []string{"opaque-id", "9007199254740993"}))
+		}},
 		{"/api/group/history", "GET", `{"grid":"42","count":32}`, "", 11240, func(c *Client) error { return contractErr(c.Group.GetHistory(ctx, "g42", "", 32)) }},
 		{"/api/group/history", "GET", `{"grid":"42","count":50,"lastMsgId":"17"}`, "", 11240, func(c *Client) error { return contractErr(c.Group.GetHistory(ctx, "42", "17", 0)) }},
 		{"/api/poll/create", "POST", `{"group_id":"42","question":"Chọn","options":["A","B"],"expired_time":0,"pinAct":true,"allow_multi_choices":true,"allow_add_new_option":false,"is_hide_vote_preview":true,"is_anonymous":false,"poll_type":0,"src":3,"imei":"fixture"}`, "", 12080, func(c *Client) error {

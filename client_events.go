@@ -1190,6 +1190,15 @@ func (c *Client) dispatchControlItem(ctx context.Context, frame ws.Frame, act st
 		_ = json.Unmarshal(parsedData, &ev)
 		ev.Action, ev.PollID, ev.GroupID, ev.ActorID, ev.Raw = act, id, item.GroupID, item.ActorID, raw
 		_ = c.Handle.Dispatch(ctx, ev)
+	case act == "pin_create" || act == "pin_unpin" || act == "pin_reorder" || act == "pin_force_sync":
+		// Friend board notifications may only carry conversationId(s).
+		// Pass the individual control, never other items in the same batch.
+		if len(dataCopy) == 0 || !json.Valid(dataCopy) {
+			return false
+		}
+		_ = c.Handle.Dispatch(ctx, event.BoardUpdate{
+			Action: act, GroupID: item.GroupID, TopicID: item.TopicID, ActorID: item.ActorID, Raw: dataCopy,
+		})
 	case !item.TopicID.IsEmpty() || actType == "board":
 		var ev event.BoardUpdate
 		if json.Unmarshal(parsedData, &ev) != nil {

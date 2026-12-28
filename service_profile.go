@@ -986,7 +986,6 @@ func (s *ProfileService) EncryptGID(ctx context.Context, uids []model.ID) (json.
 		return nil, errors.New("zalo: profile service is unavailable")
 	}
 	payload := map[string]any{
-		"uids":      model.StringsFromIDs(uids),
 		"noiseUids": model.StringsFromIDs(uids),
 	}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainProfile, "/api/gid/encrypt", 12053, payload, nil)
@@ -1003,10 +1002,16 @@ func (s *ProfileService) DecryptGID(ctx context.Context, gids []string) (json.Ra
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: profile service is unavailable")
 	}
-	payload := map[string]any{
-		"gids":       gids,
-		"globalUids": gids,
+	// PC 26.12.20, getUidFromGlobalNoiseId (650508): this field
+	// contains a JSON array encoded as a string, unlike noiseUids.
+	if gids == nil {
+		gids = []string{}
 	}
+	encoded, err := json.Marshal(gids)
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]any{"globalUids": string(encoded)}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainProfile, "/api/gid/decrypt", 12054, payload, nil)
 	if err != nil {
 		return nil, err

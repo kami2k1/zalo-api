@@ -101,6 +101,32 @@ func TestRejectedSessionAndLogout(t *testing.T) {
 	}
 }
 
+func TestFriendBoardControlsKeepOnlyTheirOwnPayload(t *testing.T) {
+	c, err := NewClient(Config{HandlerWorkers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	events := make(chan event.BoardUpdate, 8)
+	c.Handle.OnBoardUpdate(func(_ context.Context, v event.BoardUpdate) { events <- v })
+	for _, act := range []string{"pin_create", "pin_unpin", "pin_reorder", "pin_force_sync"} {
+		data := `{"conversationId":"77","timestamp":123}`
+		if act == "pin_force_sync" {
+			data = `{"conversationIds":["77","88"]}`
+		}
+		frame := fmt.Sprintf(`{"controls":[{"content":{"act":%q,"data":%s}},{"content":{"act":"typing","data":{"uid":"123"}}}]}`, act, data)
+		c.handleSocketFrame(ws.Frame{Cmd: 601}, []byte(frame))
+		select {
+		case got := <-events:
+			if got.Action != act || string(got.Raw) != data {
+				t.Fatalf("incorrect board event for %s: %s", act, got.Raw)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missed board update %s", act)
+		}
+	}
+}
+
 func TestFullFrameRouting(t *testing.T) {
 	c, err := NewClient(Config{HandlerWorkers: 1})
 	if err != nil {
