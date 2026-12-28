@@ -23,12 +23,16 @@ type PhoneSyncConfig struct {
 	V2ManualConfirmMS       int            `json:"v2_manual_confirm_ms,omitempty"`
 	V2AutoConfirmMS         int            `json:"v2_auto_confirm_ms,omitempty"`
 	V2PausedMS              int            `json:"v2_paused_ms,omitempty"`
-	V2ManualBatchMS         int            `json:"v2_manual_batch_ms,omitempty"`
-	V2AutoBatchMS           int            `json:"v2_auto_batch_ms,omitempty"`
-	V2ManualWakeMS          int            `json:"v2_manual_wake_ms,omitempty"`
-	V2AutoWakeMS            int            `json:"v2_auto_wake_ms,omitempty"`
-	V2ConversationBatchSize int            `json:"v2_conversation_batch_size,omitempty"`
-	V2TransferBatchSize     int            `json:"v2_transfer_batch_size,omitempty"`
+	// PC 26.12.20 sync_2_pc. Retry only missing scopes after a batch
+	// timeout. Omitted configuration disables grouped re-preparation.
+	V2RePrepareMaxRounds    int  `json:"v2_re_prepare_max_rounds,omitempty"`
+	V2ResetWaitAfterIdle    bool `json:"v2_reset_wait_after_idle,omitempty"`
+	V2ManualBatchMS         int  `json:"v2_manual_batch_ms,omitempty"`
+	V2AutoBatchMS           int  `json:"v2_auto_batch_ms,omitempty"`
+	V2ManualWakeMS          int  `json:"v2_manual_wake_ms,omitempty"`
+	V2AutoWakeMS            int  `json:"v2_auto_wake_ms,omitempty"`
+	V2ConversationBatchSize int  `json:"v2_conversation_batch_size,omitempty"`
+	V2TransferBatchSize     int  `json:"v2_transfer_batch_size,omitempty"`
 }
 
 // PhoneSyncQuery describes the remote preparation ranges for one source.
@@ -111,6 +115,9 @@ func (p PhoneSyncConfig) withTimeoutDefaults() PhoneSyncConfig {
 	d := defaultPhoneSyncConfig()
 	if p.BackupTTLMS < 1000 || p.BackupTTLMS > 31536000000 {
 		p.BackupTTLMS = d.BackupTTLMS
+	}
+	if p.V2RePrepareMaxRounds < 0 || p.V2RePrepareMaxRounds > 3 {
+		p.V2RePrepareMaxRounds = 0
 	}
 	p.V2ManualQuery = p.V2ManualQuery.normalized()
 	p.V2AutoQuery = p.V2AutoQuery.normalized()
@@ -256,6 +263,14 @@ func (c *Client) ingestPhoneSyncConfig(config map[string]any) {
 	timeout(autoSync["batch_timeout"], &merged.V2AutoBatchMS, 1000)
 	timeout(manualSync["wakeup_timeout"], &merged.V2ManualWakeMS, 1000)
 	timeout(autoSync["wakeup_timeout"], &merged.V2AutoWakeMS, 1000)
+	if value, ok := serverConfigInt(v2["sync_re_prepare_max_rounds"], 0, 3); ok {
+		merged.V2RePrepareMaxRounds, changed = value, true
+	}
+	// The PC default is keep=true, so an old session's zero value
+	// must also preserve elapsed active time.
+	if keep, ok := v2["sync_keep_batch_wait_across_idle"].(bool); ok {
+		merged.V2ResetWaitAfterIdle, changed = !keep, true
+	}
 	if value, ok := phoneTimeoutValue(v2["conversations_batch_size"], 1); ok && value <= 10000 {
 		merged.V2ConversationBatchSize, changed = value, true
 	}

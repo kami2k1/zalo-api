@@ -233,3 +233,43 @@ func TestPhoneBackupVisibilityAndRetention(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
+func TestSyncV2ReprepareAndTimeLedger(t *testing.T) {
+	c := &Client{}
+	apply := func(rounds, keep any) {
+		c.ingestPhoneSyncConfig(map[string]any{"setttings": map[string]any{"features": map[string]any{"sync_2_pc": map[string]any{
+			"sync_re_prepare_max_rounds": rounds, "sync_keep_batch_wait_across_idle": keep,
+		}}}})
+	}
+	if cfg := c.PhoneSyncConfig(); cfg.V2RePrepareMaxRounds != 0 || cfg.V2ResetWaitAfterIdle {
+		t.Fatal("incorrect defaults")
+	}
+	apply(float64(1), false)
+	before := c.PhoneSyncConfig()
+	if before.V2RePrepareMaxRounds != 1 || !before.V2ResetWaitAfterIdle {
+		t.Fatal("did not apply server limits")
+	}
+	for _, bad := range []any{-1, 4, nil, 1.25, "invalid", true} {
+		apply(bad, "false")
+		if c.PhoneSyncConfig() != before {
+			t.Fatalf("invalid setting %v changed policy", bad)
+		}
+	}
+	apply(float64(3), true)
+	raw, err := json.Marshal(c.PhoneSyncConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p PhoneSyncConfig
+	if json.Unmarshal(raw, &p) != nil || p.V2RePrepareMaxRounds != 3 || p.V2ResetWaitAfterIdle {
+		t.Fatal("lost persisted settings")
+	}
+	apply(float64(0), nil)
+	if c.PhoneSyncConfig().V2RePrepareMaxRounds != 0 {
+		t.Fatal("explicit zero ignored")
+	}
+	p.V2RePrepareMaxRounds = 8
+	if p.withTimeoutDefaults().V2RePrepareMaxRounds != 0 {
+		t.Fatal("invalid cached rounds accepted")
+	}
+}
