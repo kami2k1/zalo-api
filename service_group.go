@@ -2246,17 +2246,31 @@ func decodeMultiGroupInfo(raw json.RawMessage) (map[string]model.GroupInfo, erro
 	if err != nil {
 		return nil, err
 	}
-	var wrapper struct {
-		GridInfoMap map[string]model.GroupInfo `json:"gridInfoMap"`
-	}
-	if err := json.Unmarshal(data, &wrapper); err == nil && len(wrapper.GridInfoMap) > 0 {
-		return wrapper.GridInfoMap, nil
-	}
-	var direct map[string]model.GroupInfo
-	if err := json.Unmarshal(data, &direct); err != nil {
+	var rows map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rows); err != nil {
 		return nil, fmt.Errorf("zalo: decode multi group info: %w", err)
 	}
-	return direct, nil
+	if wrapped, ok := rows["gridInfoMap"]; ok {
+		rows = nil
+		if err := json.Unmarshal(wrapped, &rows); err != nil {
+			return nil, fmt.Errorf("zalo: decode gridInfoMap: %w", err)
+		}
+	}
+	// Keep the full row just as GetInfoPage does. The PC role and avatar
+	// lookup needs topMember, visibility and the presence of setting.
+	groups := make(map[string]model.GroupInfo, len(rows))
+	for key, row := range rows {
+		if len(row) == 0 || string(row) == "null" {
+			continue
+		}
+		var g model.GroupInfo
+		if err := json.Unmarshal(row, &g); err != nil {
+			return nil, fmt.Errorf("zalo: decode multi group row: %w", err)
+		}
+		g.Raw = row
+		groups[key] = g
+	}
+	return groups, nil
 }
 
 func encodeStringOrMap(m map[string]string) (string, error) {

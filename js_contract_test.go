@@ -41,6 +41,12 @@ func TestPCRequestContracts(t *testing.T) {
 	}{
 		{"/api/group/history", "GET", `{"grid":"42","count":32}`, "", 11240, func(c *Client) error { return contractErr(c.Group.GetHistory(ctx, "g42", "", 32)) }},
 		{"/api/group/history", "GET", `{"grid":"42","count":50,"lastMsgId":"17"}`, "", 11240, func(c *Client) error { return contractErr(c.Group.GetHistory(ctx, "42", "17", 0)) }},
+		{"/api/poll/create", "POST", `{"group_id":"42","question":"Chọn","options":["A","B"],"expired_time":0,"pinAct":true,"allow_multi_choices":true,"allow_add_new_option":false,"is_hide_vote_preview":true,"is_anonymous":false,"poll_type":0,"src":3,"imei":"fixture"}`, "", 12080, func(c *Client) error {
+			return contractErr(c.Poll.Create(ctx, CreatePollReq{GroupID: "g42", Question: "Chọn", Options: []string{"A", "B"}, AllowMultiChoices: true, AllowAddNewOption: true, HideVotePreview: true, PinAct: true, Src: 3}))
+		}},
+		{"/api/poll/create", "POST", `{"group_id":"42","question":"Chọn","options":["A","B"],"expired_time":0,"pinAct":false,"allow_multi_choices":true,"allow_add_new_option":true,"is_hide_vote_preview":false,"is_anonymous":false,"poll_type":0,"src":1,"imei":"fixture"}`, "", 12080, func(c *Client) error {
+			return contractErr(c.Poll.Create(ctx, CreatePollReq{GroupID: "g42", Question: "Chọn", Options: []string{"A", "B"}, AllowMultiChoices: true, AllowAddNewOption: true}))
+		}},
 		{"/api/board/topic/createv2", "POST", `{"grid":"42","type":2,"color":-16777216,"emoji":"","startTime":-1,"duration":-1,"params":"{\"client_msg_id\":\"55\",\"global_msg_id\":\"17\",\"msg_type\":1,\"senderName\":\"Tôi\",\"senderUid\":\"42\",\"title\":\"Ghim tin\"}","pinAct":1,"repeat":0,"src":0,"imei":"fixture"}`, "", 12007, func(c *Client) error {
 			return contractErr(c.Board.PinTextMessage(ctx, "g42", model.Message{MsgID: "17", CliMsgID: "55", UIDFrom: "0", MsgType: model.MsgTypeText, SenderName: "Tôi", Content: "Ghim tin"}))
 		}},

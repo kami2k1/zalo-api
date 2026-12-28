@@ -874,8 +874,16 @@ func (a *AuthService) resetSession() {
 	c.session.SelfID = ""
 	c.session.RawUIN = ""
 	c.session.Send2MeID = ""
+	c.session.MyDocumentNewIcon, c.session.MyDocumentNewIconSet = false, false
+	c.session.Send2MeName, c.session.Send2MeLegacyName = nil, nil
 	c.session.PhoneSync = nil
 	c.session.Forward = ForwardConfig{}
+	// Login responses can be partial. Clear all account controls here so
+	// defaults or a new account's flags win even if a field is omitted.
+	c.session.ChatDisplay = ChatDisplayConfig{}
+	c.session.MediaStore = MediaStoreConfig{}
+	c.session.Receipts = ReceiptConfig{}
+	c.broadcast = broadcastSettings{}
 	c.session.DecryptKey = ""
 	c.session.Cookies = nil
 	c.mu.Unlock()

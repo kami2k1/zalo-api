@@ -27,6 +27,7 @@ type CreatePollReq struct {
 	AllowMultiChoices bool
 	AllowAddNewOption bool
 	HideVotePreview   bool
+	PinAct            bool // Pin the newly created poll when group permissions allow it.
 	IsAnonymous       bool
 	PollType          int
 	Src               int
@@ -655,9 +656,9 @@ func (s *PollService) Create(ctx context.Context, req CreatePollReq) (*model.Pol
 		"question":             req.Question,
 		"options":              req.Options,
 		"expired_time":         req.ExpiredTime,
-		"pinAct":               false,
+		"pinAct":               req.PinAct,
 		"allow_multi_choices":  req.AllowMultiChoices,
-		"allow_add_new_option": req.AllowAddNewOption,
+		"allow_add_new_option": req.AllowAddNewOption && !req.HideVotePreview,
 		"is_hide_vote_preview": req.HideVotePreview,
 		"is_anonymous":         req.IsAnonymous,
 		"poll_type":            req.PollType,

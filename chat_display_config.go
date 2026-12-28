@@ -3,6 +3,7 @@ package zalo
 // ChatDisplayConfig is a per-account copy of the renderer's input and
 // group status settings. Zero is a valid sticker limit and debounce delay.
 type ChatDisplayConfig struct {
+	SendToMeEnabled          bool `json:"send_to_me_enabled,omitempty"`
 	RecentSearchSync         bool `json:"recent_search_sync,omitempty"`
 	RecentSearchContactLimit int  `json:"recent_search_contact_limit"`
 	RecentSearchKeywordLimit int  `json:"recent_search_keyword_limit"`
@@ -11,6 +12,8 @@ type ChatDisplayConfig struct {
 	SuggestionDebounceMS     int  `json:"suggestion_debounce_ms"`
 	MaxMemberMentionAll      int  `json:"max_member_mention_all"`
 	MentionAllConfigured     bool `json:"mention_all_configured,omitempty"`
+	GroupTopicsEnabled       bool `json:"group_topics_enabled,omitempty"`
+	OnlyAdminChatDisabled    bool `json:"only_admin_chat_disabled,omitempty"`
 	MaxGroupSeen             int  `json:"max_group_seen"`
 	CommunityEnabled         bool `json:"community_enabled"`
 	CommunityThreshold       int  `json:"community_threshold"`
@@ -73,6 +76,15 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 	before := v
 	for _, key := range []string{"settings", "setttings"} {
 		settings, _ := config[key].(map[string]any)
+		// The screenshot tool starts with Send to Me unavailable. Once
+		// settings.chat exists the PC enables it unless explicitly disabled.
+		if chat, ok := settings["chat"].(map[string]any); ok && chat != nil {
+			if raw, present := chat["enable_send2me"]; !present {
+				v.SendToMeEnabled = true
+			} else if enabled, valid := parseServerConfigBool(raw); valid {
+				v.SendToMeEnabled = enabled
+			}
+		}
 		features, _ := settings["features"].(map[string]any)
 		// Renderer 334771-80 applies these controls. enable_kw is not
 		// assigned by this loader and stays disabled in this PC release.
@@ -88,8 +100,18 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 			v.RecentSearchKeywordLimit = n
 			v.RecentSearchConfigured = true
 		}
+		topics, _ := features["group_topics"].(map[string]any)
+		if b, ok := parseServerConfigBool(topics["enable"]); ok {
+			v.GroupTopicsEnabled = b
+		}
 		shortcuts, _ := features["shortcut_suggest_config"].(map[string]any)
 		post, _ := features["sticker_post_typing"].(map[string]any)
+		adminChat, _ := features["only_admin_chat_setting"].(map[string]any)
+		// The renderer defaults to enabled. Keep that default for sessions
+		// created before this switch was persisted.
+		if b, ok := parseServerConfigBool(adminChat["enable_only_admin_chat_setting"]); ok {
+			v.OnlyAdminChatDisabled = !b
+		}
 		privacy, _ := features["group_privacy"].(map[string]any)
 		community, _ := privacy["community"].(map[string]any)
 		if n, ok := serverConfigInt(shortcuts["sticker_display"], 0, 128); ok {
