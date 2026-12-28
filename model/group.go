@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
 
 type GroupSetting struct {
 	BlockName        int `json:"blockName"`
@@ -74,6 +77,9 @@ func (g *GroupInfo) UnmarshalJSON(data []byte) error {
 	type fields GroupInfo
 	var wire struct {
 		fields
+		TopMember     json.RawMessage `json:"topMember"`
+		Type          json.RawMessage `json:"type"`
+		GroupType     json.RawMessage `json:"groupType"`
 		Version       ID              `json:"version"`
 		Grid          ID              `json:"grid"`
 		HasMoreMember json.RawMessage `json:"hasMoreMember"`
@@ -85,6 +91,33 @@ func (g *GroupInfo) UnmarshalJSON(data []byte) error {
 	g.Version = wire.Version.String()
 	if g.GroupID.IsEmpty() {
 		g.GroupID = wire.Grid
+	}
+	if typ, ok := parseModelIntOK(wire.Type); ok {
+		g.Type = typ
+	} else {
+		g.Type = parseModelInt(wire.GroupType)
+	}
+	// The PC group manager reads the per-user isAdmin marker from
+	// topMember. This is only a preview: never replace the complete
+	// adminIds list or revoke a person absent from the preview.
+	var top []struct {
+		ID      ID              `json:"id"`
+		IsAdmin json.RawMessage `json:"isAdmin"`
+	}
+	if len(wire.TopMember) > 0 && json.Unmarshal(wire.TopMember, &top) == nil {
+		for _, entry := range top {
+			if entry.ID.IsEmpty() || entry.ID == "0" || entry.ID == g.CreatorID {
+				continue
+			}
+			switch string(entry.IsAdmin) {
+			case "true", "1", `"1"`:
+				if !slices.Contains(g.AdminIDs, entry.ID) {
+					g.AdminIDs = append(g.AdminIDs, entry.ID)
+				}
+			case "false", "0", `"0"`:
+				g.AdminIDs = slices.DeleteFunc(g.AdminIDs, func(id ID) bool { return id == entry.ID })
+			}
+		}
 	}
 	if hm, ok := parseModelIntOK(wire.HasMoreMember); ok {
 		g.HasMoreMember = hm
