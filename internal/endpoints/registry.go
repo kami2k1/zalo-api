@@ -23,6 +23,7 @@ const (
 	DomainMediaStore       = "media_store"
 	DomainMediaStoreSendMe = "media_store_send2me"
 	DomainProfile          = "profile"
+	DomainMobileID         = "zwid"
 	DomainSticker          = "sticker"
 	DomainVoiceCall        = "voice_call"
 	DomainFriendLAN        = "friendLan"
@@ -69,6 +70,7 @@ var defaultFallbacks = map[string]string{
 	DomainPhotoOriginal:    "https://files-wpa.chat.zalo.me",
 	DomainFriend:           "https://friend-wpa.chat.zalo.me",
 	DomainProfile:          "https://profile-wpa.chat.zalo.me",
+	DomainMobileID:         "https://zwid.api.zalo.me",
 	DomainSticker:          "https://sticker-wpa.chat.zalo.me",
 	DomainVoiceCall:        "https://voicecall-wpa.chat.zalo.me",
 	DomainConversation:     "https://convers-wpa.chat.zalo.me",
