@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/kami2k1/zalo-api/internal/endpoints"
 	"github.com/kami2k1/zalo-api/model"
@@ -31,6 +32,17 @@ type QuickMsgReq struct {
 	Title   string
 	Media   any
 	Type    int
+}
+
+// The desktop editor keeps the text and its parameters together, including
+// an empty title for a photo-only shortcut. Media is null when removed.
+func (req QuickMsgReq) payload() map[string]any {
+	return map[string]any{
+		"keyword": req.Keyword,
+		"message": map[string]string{"title": strings.TrimSpace(req.Title), "params": ""},
+		"media":   req.Media,
+		"type":    req.Type,
+	}
 }
 
 type AutoReplyReq struct {
@@ -245,10 +257,8 @@ func (s *QuickMsgService) Create(ctx context.Context, req QuickMsgReq) (json.Raw
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: quick message service is unavailable")
 	}
-	payload := map[string]any{
-		"keyword": req.Keyword, "title": req.Title, "message": req.Title,
-		"media": req.Media, "type": req.Type, "imei": identityIMEI(s.client),
-	}
+	payload := req.payload()
+	payload["imei"] = identityIMEI(s.client)
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainQuickMessage, "/api/quickmessage/create", 12029, payload, nil)
 	if err != nil {
 		return nil, err
@@ -263,10 +273,8 @@ func (s *QuickMsgService) Update(ctx context.Context, req QuickMsgReq) (json.Raw
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: quick message service is unavailable")
 	}
-	payload := map[string]any{
-		"itemId": req.ItemID, "keyword": req.Keyword, "title": req.Title,
-		"message": req.Title, "media": req.Media, "type": req.Type,
-	}
+	payload := req.payload()
+	payload["itemId"] = req.ItemID
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainQuickMessage, "/api/quickmessage/update", 12026, payload, nil)
 	if err != nil {
 		return nil, err
