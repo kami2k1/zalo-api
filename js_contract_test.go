@@ -20,6 +20,22 @@ import (
 
 func contractErr[T any](_ T, err error) error { return err }
 
+func TestGIFContentIDPreservesProviderType(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"", "{}"}, {"null", "{}"}, {`""`, "{}"}, {"0", "{}"}, {"false", "{}"},
+		{`{"id":23}`, "{}"}, {"[4]", "{}"}, {"invalid", "{}"},
+		{`"0"`, `{"contentId":"0"}`}, {`"gif-tag"`, `{"contentId":"gif-tag"}`},
+		{"9007199254740993", `{"contentId":9007199254740993}`},
+	} {
+		payload := map[string]any{}
+		addGIFContentID(payload, json.RawMessage(tc.raw))
+		got, err := json.Marshal(payload)
+		if err != nil || string(got) != tc.want {
+			t.Errorf("id=%q got %s err=%v, want %s", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
 func checkWireJSON(t *testing.T, raw []byte, want string) {
 	t.Helper()
 	var actual, expected any
@@ -149,6 +165,12 @@ func TestPCRequestContracts(t *testing.T) {
 		}},
 		{"/api/group/gif", "POST", `{"clientId":"12","grid":"34","visibility":1,"thumb":"thumb","href":"gif","width":4,"height":5,"src":0,"msg":"","type":0,"ttl":0}`, "", 11194, func(c *Client) error {
 			return contractErr(c.Group.SendGIF(ctx, GroupGIFReq{GroupID: "g34", ClientID: "12", ThumbURL: "thumb", HDURL: "gif", Width: 4, Height: 5, Visibility: 1}))
+		}},
+		{"/api/message/gif", "POST", `{"clientId":"12","toid":"34","thumb":"thumb","href":"gif","width":4,"height":5,"src":2,"msg":"","type":0,"ttl":0,"contentId":"0034"}`, "", 11292, func(c *Client) error {
+			return contractErr(c.Message.SendGIF(ctx, SendGIFReq{ToUID: "34", ClientID: "12", ThumbURL: "thumb", HDURL: "gif", Width: 4, Height: 5, ZSource: 2, ContentID: json.RawMessage(`"0034"`)}))
+		}},
+		{"/api/group/gif", "POST", `{"clientId":"12","grid":"34","visibility":1,"thumb":"thumb","href":"gif","width":4,"height":5,"src":2,"msg":"","type":0,"ttl":0,"contentId":945}`, "", 11194, func(c *Client) error {
+			return contractErr(c.Group.SendGIF(ctx, GroupGIFReq{GroupID: "g34", ClientID: "12", ThumbURL: "thumb", HDURL: "gif", Width: 4, Height: 5, Visibility: 1, ZSource: 2, ContentID: json.RawMessage("945")}))
 		}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {

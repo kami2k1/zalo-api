@@ -122,16 +122,18 @@ type SendStickerReq struct {
 }
 
 type SendGIFReq struct {
-	ToUID    model.ID
-	ThumbURL string
-	HDURL    string
-	SmallURL string
-	Width    int
-	Height   int
-	Type     int
-	ZSource  int
-	TTL      int64
-	ClientID string
+	ToUID model.ID
+	// ContentID is the optional provider's original JSON id (string or number).
+	ContentID json.RawMessage
+	ThumbURL  string
+	HDURL     string
+	SmallURL  string
+	Width     int
+	Height    int
+	Type      int
+	ZSource   int
+	TTL       int64
+	ClientID  string
 }
 
 type SendContactReq struct {
@@ -639,6 +641,27 @@ func (s *MessageService) SendSticker(ctx context.Context, req SendStickerReq) (*
 	return decodeSendResult(env.Data, cidStr)
 }
 
+// The PC sender forwards a truthy gif.id without converting its JSON type.
+// A URL-only send must omit contentId, including on the group route.
+func addGIFContentID(payload map[string]any, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var id string
+	if json.Unmarshal(raw, &id) == nil {
+		if id != "" {
+			payload["contentId"] = id
+		}
+		return
+	}
+	var number json.Number
+	if json.Unmarshal(raw, &number) == nil {
+		if n, err := number.Float64(); err == nil && n != 0 {
+			payload["contentId"] = number
+		}
+	}
+}
+
 func (s *MessageService) SendGIF(ctx context.Context, req SendGIFReq) (*model.SendResult, error) {
 	if s == nil || s.client == nil {
 		return nil, errors.New("zalo: message service is unavailable")
@@ -654,6 +677,7 @@ func (s *MessageService) SendGIF(ctx context.Context, req SendGIFReq) (*model.Se
 		"clientId": cidStr, "thumb": req.ThumbURL, "href": req.HDURL, "width": req.Width, "height": req.Height,
 		"msg": "", "src": req.ZSource, "type": 0, "ttl": req.TTL,
 	}
+	addGIFContentID(payload, req.ContentID)
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainFile, "/api/message/gif", payload, nil)
 	if err != nil {
 		return nil, err

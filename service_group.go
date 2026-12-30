@@ -83,7 +83,9 @@ type GroupStickerReq struct {
 }
 
 type GroupGIFReq struct {
-	GroupID    model.ID
+	GroupID model.ID
+	// ContentID is the optional provider's original JSON id (string or number).
+	ContentID  json.RawMessage
 	ThumbURL   string
 	HDURL      string
 	SmallURL   string
@@ -512,6 +514,7 @@ func (s *GroupService) SendGIF(ctx context.Context, req GroupGIFReq) (*model.Sen
 		"clientId": cidStr, "thumb": req.ThumbURL, "href": req.HDURL, "width": req.Width, "height": req.Height,
 		"msg": "", "src": req.ZSource, "type": 0, "ttl": req.TTL,
 	}
+	addGIFContentID(payload, req.ContentID)
 	env, err := s.client.http.SessionPostQueryEncrypted(ctx, endpoints.DomainFile, "/api/group/gif", payload, nil)
 	if err != nil {
 		return nil, err
