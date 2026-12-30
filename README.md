@@ -5,7 +5,7 @@ Thư viện Go cho người phát triển ứng dụng và bot. Dự án desktop
 > [!WARNING]
 > **Đây là dự án cộng đồng không chính thức, độc lập với Zalo và VNG.** Zalo và VNG không phát hành, tài trợ hay bảo chứng cho dự án này. Giao thức có thể thay đổi, dẫn đến lỗi đăng nhập, thiếu tin hoặc gián đoạn dịch vụ. Hãy bắt đầu bằng dữ liệu mẫu và chỉ thử trực tuyến với tài khoản được phép sử dụng. Không gửi mã QR đăng nhập, cookie, khóa phiên hay nội dung trò chuyện cho người khác.
 
-[Đóng góp](CONTRIBUTING.md) · [Đối chiếu JavaScript của Zalo PC](docs/PC-REFERENCE.md) · [Báo lỗi bảo mật](SECURITY.md) · [MIT](LICENSE)
+[Đóng góp](CONTRIBUTING.md) · [Tra hàm core, JS và giao diện](map.md) · [Đối chiếu JavaScript của Zalo PC](docs/PC-REFERENCE.md) · [Báo lỗi bảo mật](SECURITY.md) · [MIT](LICENSE)
 
 Thư viện **Pure Go (`CGO_ENABLED=0`)** dành cho Zalo PC (`26.10.20`, `type=24`, `zpw_ver=694`, `zpw_type=30`), hỗ trợ đăng nhập QR trên CLI/Web, khôi phục phiên `session.json`, nhận sự kiện thời gian thực qua WebSocket nhị phân với cơ chế đăng ký hàm kiểu Go (`client.Handle.On(...)`), và **22 nhóm dịch vụ**. Xem [phạm vi hỗ trợ và thay đổi API](./docs/MIGRATION.md).
 
