@@ -484,6 +484,7 @@ func (c *Client) Session() SessionSnapshot {
 	c.mu.RLock()
 	snapshot := c.session
 	snapshot.PhoneSync = clonePhoneSyncConfig(snapshot.PhoneSync)
+	snapshot.Receipts = snapshot.Receipts.clone()
 	jar := c.jar
 	c.mu.RUnlock()
 	if jar != nil {
@@ -541,6 +542,7 @@ func (c *Client) snapshotLocked() SessionSnapshot {
 	c.session.SavedAt = time.Now().UTC()
 	snapshot := c.session
 	snapshot.PhoneSync = clonePhoneSyncConfig(snapshot.PhoneSync)
+	snapshot.Receipts = snapshot.Receipts.clone()
 	return snapshot
 }
 

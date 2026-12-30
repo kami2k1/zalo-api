@@ -11,16 +11,17 @@ import (
 // ReceiptConfig follows ack_seen. The zero value is the PC default
 // (v2_enable=true, v1_retry=false), including for older saved sessions.
 type ReceiptConfig struct {
-	GrayOtherDot  bool `json:"gray_other_dot,omitempty"`
-	TabSeenByTime bool `json:"tab_seen_by_time,omitempty"`
-	UseV1         bool `json:"use_v1,omitempty"`
-	RetryV1       bool `json:"retry_v1,omitempty"`
+	GrayOtherDot  bool             `json:"gray_other_dot,omitempty"`
+	TabSeenByTime bool             `json:"tab_seen_by_time,omitempty"`
+	UseV1         bool             `json:"use_v1,omitempty"`
+	RetryV1       bool             `json:"retry_v1,omitempty"`
+	SeenRetry     *SeenRetryConfig `json:"seen_retry,omitempty"`
 }
 
 func (c *Client) ReceiptConfig() ReceiptConfig {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.session.Receipts
+	return c.session.Receipts.clone()
 }
 
 func (c *Client) ingestReceiptConfig(config map[string]any) {
@@ -29,6 +30,11 @@ func (c *Client) ingestReceiptConfig(config map[string]any) {
 		features, _ := settings["features"].(map[string]any)
 		if features == nil {
 			continue
+		}
+		if raw, ok := features["retry_send_seen"].(map[string]any); ok {
+			c.mu.Lock()
+			c.session.Receipts.ingestSeenRetry(raw)
+			c.mu.Unlock()
 		}
 		count, _ := features["conv_unread_count"].(map[string]any)
 		if flag, ok := serverConfigInt(count["apply_gray_dot_others_tab"], 0, 1); ok {

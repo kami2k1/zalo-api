@@ -352,6 +352,7 @@ func (a *AuthService) LoginSession(ctx context.Context, snapshot SessionSnapshot
 	snapshot.Send2MeName = cloneStringMap(snapshot.Send2MeName)
 	snapshot.Send2MeLegacyName = cloneStringMap(snapshot.Send2MeLegacyName)
 	snapshot.PhoneSync = clonePhoneSyncConfig(snapshot.PhoneSync)
+	snapshot.Receipts = snapshot.Receipts.clone()
 	a.client.mu.Lock()
 	a.client.session = snapshot
 	a.client.authenticated = a.client.jar.ZPWSek() != ""
