@@ -654,7 +654,9 @@ func DecodeMessageReceipt(raw json.RawMessage, selfID model.ID, group, seen bool
 	}
 	if isSeen {
 		seenUIDs := item.UIDs
-		if len(seenUIDs) == 0 && len(item.DeliveredUIDs) > 0 {
+		// A group can report that the message was read without naming
+		// the reader. Its delivery list is not a list of readers.
+		if len(seenUIDs) == 0 && !isGroup && len(item.DeliveredUIDs) > 0 {
 			seenUIDs = item.DeliveredUIDs
 		}
 		if len(seenUIDs) == 0 && !isGroup && !convID.IsEmpty() {
