@@ -23,6 +23,7 @@ type ChatDisplayConfig struct {
 	DatePickerDisablePresets bool `json:"date_picker_disable_presets,omitempty"`
 
 	NotificationTiming NotificationTiming `json:"notification_timing,omitzero"`
+	InChatSearch       InChatSearchConfig `json:"in_chat_search,omitzero"`
 }
 
 func defaultChatDisplayConfig() ChatDisplayConfig {
@@ -95,6 +96,7 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 		// PC 26.12.20 reads date_picker_filter from server-info. Its
 		// renderer compares both switches with true (not truthiness).
 		if key == "setttings" {
+			v.InChatSearch.update(features)
 			picker, _ := features["date_picker_filter"].(map[string]any)
 			if b, ok := picker["enable_v2"].(bool); ok {
 				v.DatePickerV2 = b
