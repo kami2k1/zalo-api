@@ -591,7 +591,7 @@ func (c *Client) SessionGetCommand(ctx context.Context, domainType string, path 
 	if err != nil {
 		return nil, err
 	}
-	return c.decodeSessionEnvelope(env)
+	return c.decodeCommandSessionEnvelope(env, commandID)
 }
 
 func (c *Client) SessionPostCommand(ctx context.Context, domainType string, path string, commandID int, payload any, extraQuery map[string]string) (*Envelope, error) {
@@ -620,7 +620,7 @@ func (c *Client) sessionPostForm(ctx context.Context, domainType, path string, c
 	if err != nil {
 		return nil, err
 	}
-	return c.decodeSessionEnvelope(env)
+	return c.decodeCommandSessionEnvelope(env, commandID)
 }
 
 func (c *Client) SessionPostCommandBody(ctx context.Context, domainType string, path string, commandID int, payload any, extraQuery map[string]string) (*Envelope, error) {
@@ -762,11 +762,18 @@ func (c *Client) SessionPostMultipartForm(ctx context.Context, domainType string
 }
 
 func (c *Client) decodeSessionEnvelope(env *Envelope) (*Envelope, error) {
+	return c.decodeCommandSessionEnvelope(env, 0)
+}
+
+func (c *Client) decodeCommandSessionEnvelope(env *Envelope, commandID int) (*Envelope, error) {
 	if env == nil || env.ErrorCode != 0 {
 		return env, nil
 	}
 	raw := env.Data
 	trimmed := bytes.TrimSpace(raw)
+	if groupDecision(commandID) && len(trimmed) > 0 && trimmed[0] == '{' {
+		return groupDecisionObject(env)
+	}
 	if len(trimmed) == 0 || trimmed[0] != '"' {
 		return env, nil
 	}
@@ -784,6 +791,9 @@ func (c *Client) decodeSessionEnvelope(env *Envelope) (*Envelope, error) {
 	}
 	if !json.Valid(plain) {
 		return nil, errors.New("invalid JSON in decrypted session response")
+	}
+	if groupDecision(commandID) {
+		return parseGroupDecision(plain)
 	}
 	// Business payloads may themselves contain data, reqId or act. Only
 	// unwrap an object that actually declares a protocol status.
@@ -844,6 +854,11 @@ func (c *Client) executeWithRetryCommand(ctx context.Context, domainType string,
 		if err == nil {
 			return env, nil
 		}
+		// Repeating a group mutation after losing its reply could apply it
+		// to a different membership. A missing decision is not transient.
+		if groupMutation(opts.commandID) || errors.Is(err, errInvalidGroupDecision) {
+			return nil, fmt.Errorf("zalo command %d failed: %w", opts.commandID, err)
+		}
 		lastErr = err
 		var httpErr *HTTPError
 		if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 &&
@@ -872,6 +887,9 @@ func (c *Client) doJSON(ctx context.Context, method string, rawURL string, conte
 	statusCode, rawBody, reqPath, err := c.performRequest(ctx, method, rawURL, contentType, body, opts)
 	if err != nil {
 		return nil, err
+	}
+	if groupDecision(opts.commandID) {
+		return groupDecisionHTTP(statusCode, reqPath, rawBody)
 	}
 	if statusCode == http.StatusRequestTimeout && len(bytes.TrimSpace(rawBody)) > 0 {
 		var env Envelope
