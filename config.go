@@ -70,6 +70,7 @@ type SessionSnapshot struct {
 	Forward              ForwardConfig             `json:"forward,omitzero"`
 	ChatDisplay          ChatDisplayConfig         `json:"chat_display,omitzero"`
 	MediaStore           MediaStoreConfig          `json:"media_store,omitzero"`
+	ImageLoad            ImageLoadConfig           `json:"image_load,omitzero"`
 	Receipts             ReceiptConfig             `json:"receipts,omitzero"`
 	DecryptKey           string                    `json:"decrypt_key,omitempty"`
 	IMEI                 string                    `json:"imei,omitempty"`

@@ -13,6 +13,8 @@ type ChatDisplayConfig struct {
 	MaxMemberMentionAll      int  `json:"max_member_mention_all"`
 	MentionAllConfigured     bool `json:"mention_all_configured,omitempty"`
 	GroupTopicsEnabled       bool `json:"group_topics_enabled,omitempty"`
+	CommonGroupsProfile      bool `json:"common_groups_profile,omitempty"`
+	CommonGroupsFriendList   bool `json:"common_groups_friend_list,omitempty"`
 	OnlyAdminChatDisabled    bool `json:"only_admin_chat_disabled,omitempty"`
 	MaxGroupSeen             int  `json:"max_group_seen"`
 	CommunityEnabled         bool `json:"community_enabled"`
@@ -86,6 +88,14 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 			}
 		}
 		features, _ := settings["features"].(map[string]any)
+		if common, ok := features["common_gr"].(map[string]any); ok {
+			if flag, valid := serverConfigInt(common["profile"], 0, 1); valid {
+				v.CommonGroupsProfile = flag == 1
+			}
+			if flag, valid := serverConfigInt(common["fr_list"], 0, 1); valid {
+				v.CommonGroupsFriendList = flag == 1
+			}
+		}
 		// Renderer 334771-80 applies these controls. enable_kw is not
 		// assigned by this loader and stays disabled in this PC release.
 		recent, _ := features["sync_recent_search"].(map[string]any)

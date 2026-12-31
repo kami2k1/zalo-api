@@ -883,6 +883,7 @@ func (a *AuthService) resetSession() {
 	// defaults or a new account's flags win even if a field is omitted.
 	c.session.ChatDisplay = ChatDisplayConfig{}
 	c.session.MediaStore = MediaStoreConfig{}
+	c.session.ImageLoad = ImageLoadConfig{}
 	c.session.Receipts = ReceiptConfig{}
 	c.broadcast = broadcastSettings{}
 	c.session.DecryptKey = ""

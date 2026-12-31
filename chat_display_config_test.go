@@ -5,6 +5,26 @@ import (
 	"testing"
 )
 
+func TestCommonGroupsUseSeparateProfileAndContactFlags(t *testing.T) {
+	c := &Client{}
+	update := func(features map[string]any) ChatDisplayConfig {
+		c.ingestServerInfoConfig(map[string]any{"setttings": map[string]any{"features": map[string]any{"common_gr": features}}})
+		return c.ChatDisplayConfig()
+	}
+	if got := c.ChatDisplayConfig(); got.CommonGroupsProfile || got.CommonGroupsFriendList {
+		t.Fatal("common_gr is off by default")
+	}
+	if got := update(map[string]any{"profile": 1, "fr_list": 0}); !got.CommonGroupsProfile || got.CommonGroupsFriendList {
+		t.Fatal("profile switch was not independent")
+	}
+	if got := update(map[string]any{"profile": 2, "fr_list": "1"}); !got.CommonGroupsProfile || !got.CommonGroupsFriendList {
+		t.Fatal("invalid profile override or missed list flag")
+	}
+	if got := update(map[string]any{"profile": 0}); got.CommonGroupsProfile || !got.CommonGroupsFriendList {
+		t.Fatal("partial update clobbered friend list")
+	}
+}
+
 func TestChatDisplayDefaultsPartialUpdatesAndRestore(t *testing.T) {
 	c := &Client{}
 	want := ChatDisplayConfig{MaxMemberMentionAll: 99, RecentSearchContactLimit: 5, RecentSearchKeywordLimit: 5, SuggestedStickers: 9, SuggestionDebounceMS: 250, MaxGroupSeen: 20, CommunityEnabled: true, CommunityThreshold: 100}
