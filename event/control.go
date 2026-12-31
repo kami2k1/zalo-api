@@ -16,6 +16,7 @@ const (
 	GroupMemberJoined  GroupEventType = "join"
 	GroupMemberAdded   GroupEventType = "add_member"
 	GroupMemberLeft    GroupEventType = "leave"
+	GroupMemberRemoved GroupEventType = "remove_member"
 	GroupMemberKicked  GroupEventType = "kick_member"
 	GroupMemberBlocked GroupEventType = "block_member"
 	GroupAdminAdded    GroupEventType = "add_admin"

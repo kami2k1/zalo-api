@@ -1154,12 +1154,13 @@ func (c *Client) dispatchControlItem(ctx context.Context, frame ws.Frame, act st
 		return true
 	}
 	var item struct {
-		UID     model.ID `json:"uid"`
-		From    model.ID `json:"fromUid"`
-		GroupID model.ID `json:"groupId"`
-		PollID  model.ID `json:"pollId"`
-		TopicID model.ID `json:"topicId"`
-		ActorID model.ID `json:"actorId"`
+		UID        model.ID `json:"uid"`
+		From       model.ID `json:"fromUid"`
+		GroupID    model.ID `json:"groupId"`
+		GroupIDAlt model.ID `json:"group_id"`
+		PollID     model.ID `json:"pollId"`
+		TopicID    model.ID `json:"topicId"`
+		ActorID    model.ID `json:"actorId"`
 	}
 	if json.Unmarshal(parsedData, &item) != nil {
 		_ = c.Handle.Dispatch(ctx, event.ControlEvent{
@@ -1171,6 +1172,12 @@ func (c *Client) dispatchControlItem(ctx context.Context, frame ws.Frame, act st
 			Raw:     raw,
 		})
 		return true
+	}
+	isGroupControl := actType == "group" || actType == "group_event" || actType == "gr"
+	// The desktop group worker accepts groupId or group_id. Scope the
+	// alternate spelling to group notifications, not unrelated controls.
+	if isGroupControl && item.GroupID.IsEmpty() {
+		item.GroupID = item.GroupIDAlt
 	}
 	switch {
 	case act == "typing" || act == "gtyping":
@@ -1234,11 +1241,12 @@ func (c *Client) dispatchControlItem(ctx context.Context, frame ws.Frame, act st
 			return false
 		}
 		ev := wire.GroupControl
+		ev.GroupID = item.GroupID
 		ev.SubType, ev.Raw = act, raw
 		if len(wire.Type) > 0 && wire.Type[0] == '"' {
 			_ = json.Unmarshal(wire.Type, &ev.Type)
 		}
-		if ev.Type == "" || act != "" && (actType == "group" || actType == "group_event" || actType == "gr") {
+		if ev.Type == "" || act != "" && isGroupControl {
 			ev.Type = event.GroupEventType(act)
 		}
 		if act == "force" && actType == "update_setting" {

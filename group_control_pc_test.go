@@ -51,3 +51,34 @@ func TestGroupControlPreservesEachPCActionAndSetting(t *testing.T) {
 		}
 	}
 }
+
+func TestPCGroupRemovalUsesGroupIDAlias(t *testing.T) {
+	c, err := NewClient(Config{HandlerWorkers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got := make(chan event.GroupControl, 3)
+	c.Handle.OnGroupControl(func(_ context.Context, v event.GroupControl) { got <- v })
+	body := []byte(`{"controls":[
+		{"ts":108,"content":{"act":"remove_member","act_type":"group","data":{"group_id":9007199254740993,"type":1,"sourceId":"8","updateMembers":[{"id":32},{"id":"10"}]}}},
+		{"ts":109,"content":{"act":"leave","act_type":"group","data":{"groupId":"122","group_id":"999","updateMembers":[{"id":8}]}}}
+	]}`)
+	if !c.dispatchControlsPayload(t.Context(), ws.Frame{Cmd: 600}, body) {
+		t.Fatal("dropped group controls")
+	}
+	for i := range 2 {
+		select {
+		case v := <-got:
+			if i == 0 {
+				if v.Type != event.GroupMemberRemoved || v.SubType != "remove_member" || v.GroupID != "9007199254740993" || v.SourceID != "8" || v.Timestamp.UnixMilli() != 108 || len(v.UpdateMembers) != 2 || v.UpdateMembers[1].UID != "10" {
+					t.Fatal("lost group removal, timestamp, or affected member")
+				}
+			} else if v.Type != event.GroupMemberLeft || v.GroupID != "122" || v.Timestamp.UnixMilli() != 109 {
+				t.Fatal("canonical groupId did not take precedence")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing removal event")
+		}
+	}
+}
