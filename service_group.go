@@ -2151,10 +2151,7 @@ func (s *GroupService) UpgradeCommunity(ctx context.Context, groupID model.ID) (
 	if language == "" {
 		language = "vi"
 	}
-	payload := map[string]any{
-		"grId": groupID.StripGroupPrefix(), "grid": groupID.StripGroupPrefix(),
-		"language": language, "lang": language, "imei": identityIMEI(s.client),
-	}
+	payload := map[string]any{"grId": groupID.StripGroupPrefix(), "language": language}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/upgrade/community", 12180, payload, nil)
 	if err != nil {
 		return nil, err
@@ -2176,10 +2173,7 @@ func (s *GroupService) GetCommunityQuota(ctx context.Context, groupID model.ID) 
 	if language == "" {
 		language = "vi"
 	}
-	payload := map[string]any{
-		"grId": groupID.StripGroupPrefix(), "grid": groupID.StripGroupPrefix(),
-		"language": language, "imei": identityIMEI(s.client),
-	}
+	payload := map[string]any{"language": language, "grId": groupID.StripGroupPrefix()}
 	env, err := s.client.http.SessionGetCommand(ctx, endpoints.DomainGroup, "/api/group/quota/community", 12181, payload, nil)
 	if err != nil {
 		return nil, err
