@@ -19,6 +19,10 @@ type ChatDisplayConfig struct {
 	MaxGroupSeen             int  `json:"max_group_seen"`
 	CommunityEnabled         bool `json:"community_enabled"`
 	CommunityThreshold       int  `json:"community_threshold"`
+	DatePickerV2             bool `json:"date_picker_v2,omitempty"`
+	DatePickerDisablePresets bool `json:"date_picker_disable_presets,omitempty"`
+
+	NotificationTiming NotificationTiming `json:"notification_timing,omitzero"`
 }
 
 func defaultChatDisplayConfig() ChatDisplayConfig {
@@ -88,6 +92,21 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 			}
 		}
 		features, _ := settings["features"].(map[string]any)
+		// PC 26.12.20 reads date_picker_filter from server-info. Its
+		// renderer compares both switches with true (not truthiness).
+		if key == "setttings" {
+			picker, _ := features["date_picker_filter"].(map[string]any)
+			if b, ok := picker["enable_v2"].(bool); ok {
+				v.DatePickerV2 = b
+			}
+			if b, ok := picker["enable_presets"].(bool); ok {
+				v.DatePickerDisablePresets = !b
+			}
+		}
+		// Both authen-info and server-info feed the remote notification cache.
+		if raw, ok := features["out_app_notification"].(map[string]any); ok {
+			v.NotificationTiming.merge(raw)
+		}
 		if common, ok := features["common_gr"].(map[string]any); ok {
 			if flag, valid := serverConfigInt(common["profile"], 0, 1); valid {
 				v.CommonGroupsProfile = flag == 1
