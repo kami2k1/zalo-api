@@ -308,10 +308,10 @@ func (c *Client) handlePushFrame(frame ws.Frame, payload []byte) {
 			if msg.IsGroup {
 				groupID = msg.IDTo.WithGroupPrefix()
 			}
+			// The envelope has its own client ID. Only content identifies
+			// the original message (PC keeps the fallback scoped to
+			// conversation, sender and content.cliMsgId).
 			cliID := undoContent.CliMsgID.String()
-			if cliID == "" {
-				cliID = msg.CliMsgID
-			}
 			_ = c.Handle.Dispatch(c.currentEventContext(), event.Undo{
 				MsgID:       msg.MsgID,
 				CliMsgID:    cliID,
