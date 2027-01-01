@@ -3,6 +3,7 @@ package zalo
 // ChatDisplayConfig is a per-account copy of the renderer's input and
 // group status settings. Zero is a valid sticker limit and debounce delay.
 type ChatDisplayConfig struct {
+	DisableExcelPastePrompt  bool `json:"disable_excel_paste_prompt,omitempty"`
 	AutoScrollPixels         int  `json:"auto_scroll_pixels,omitempty"`
 	AutoScrollConfigured     bool `json:"auto_scroll_configured,omitempty"`
 	SendToMeEnabled          bool `json:"send_to_me_enabled,omitempty"`
@@ -120,6 +121,11 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 		// renderer compares both switches with true (not truthiness).
 		if key == "setttings" {
 			v.InChatSearch.update(features)
+			// PC defaults to allowing an Excel paste choice. Only server-info
+			// updates this feature, independently of the user's preferred format.
+			if enabled, ok := parseServerConfigBool(features["enable_popup_copy_excel"]); ok {
+				v.DisableExcelPastePrompt = !enabled
+			}
 			picker, _ := features["date_picker_filter"].(map[string]any)
 			if b, ok := picker["enable_v2"].(bool); ok {
 				v.DatePickerV2 = b
