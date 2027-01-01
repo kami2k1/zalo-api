@@ -21,7 +21,8 @@ func TestCameraOffSerializesDatagramWrites(t *testing.T) {
 	defer sender.Close()
 	s := &MediaCallSession{}
 	s.SetVideoEnabled(true)
-	if !s.writeVideoDatagram(sender, receiver.LocalAddr().(*net.UDPAddr), []byte("synthetic-frame")) {
+	_, first, _ := s.takeVideoFrame(nil)
+	if !s.writeVideoDatagram(first, sender, receiver.LocalAddr().(*net.UDPAddr), []byte("synthetic-frame")) {
 		t.Fatal("enabled video was blocked")
 	}
 	var wg sync.WaitGroup
@@ -34,7 +35,7 @@ func TestCameraOffSerializesDatagramWrites(t *testing.T) {
 					return
 				default:
 				}
-				s.writeVideoDatagram(sender, receiver.LocalAddr().(*net.UDPAddr), []byte("synthetic-frame"))
+				s.writeVideoDatagram(first, sender, receiver.LocalAddr().(*net.UDPAddr), []byte("synthetic-frame"))
 				runtime.Gosched()
 			}
 		})
@@ -42,7 +43,7 @@ func TestCameraOffSerializesDatagramWrites(t *testing.T) {
 	s.SetVideoEnabled(false)
 	afterOff := s.videoTxPkts.Load()
 	for i := 0; i < 1000; i++ {
-		if s.writeVideoDatagram(sender, receiver.LocalAddr().(*net.UDPAddr), []byte("stale-frame")) {
+		if s.writeVideoDatagram(first, sender, receiver.LocalAddr().(*net.UDPAddr), []byte("stale-frame")) {
 			t.Error("sent a datagram after camera-off returned")
 			break
 		}
@@ -54,14 +55,15 @@ func TestCameraOffSerializesDatagramWrites(t *testing.T) {
 		t.Fatalf("TX count advanced after camera OFF: %d -> %d", afterOff, got)
 	}
 	s.SetVideoEnabled(true)
-	if !s.writeVideoDatagram(sender, receiver.LocalAddr().(*net.UDPAddr), []byte("resumed-frame")) {
+	_, next, _ := s.takeVideoFrame(nil)
+	if !s.writeVideoDatagram(next, sender, receiver.LocalAddr().(*net.UDPAddr), []byte("resumed-frame")) {
 		t.Fatal("video did not resume")
 	}
 	beforeFailure := s.videoTxPkts.Load()
 	if err := sender.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if s.writeVideoDatagram(sender, receiver.LocalAddr().(*net.UDPAddr), []byte("failed-write")) || s.videoTxPkts.Load() != beforeFailure {
+	if s.writeVideoDatagram(next, sender, receiver.LocalAddr().(*net.UDPAddr), []byte("failed-write")) || s.videoTxPkts.Load() != beforeFailure {
 		t.Fatal("failed UDP write was reported as transmitted video")
 	}
 }

@@ -173,6 +173,7 @@ type MediaCallSession struct {
 	videoOverride atomic.Bool
 	videoEnabled  atomic.Bool
 	videoSendMu   sync.Mutex
+	videoEpoch    uint64 // protected by videoSendMu
 	videoSynced   atomic.Bool
 	videoGap      atomic.Bool
 	hevcWarned    atomic.Bool
@@ -680,6 +681,9 @@ func (m *MediaCallSession) SetVideoEnabled(on bool) {
 	// Wait for any in-flight datagram before returning camera-off. A frame
 	// already packetized by the media loop must pass this same sender gate.
 	m.videoSendMu.Lock()
+	if !on {
+		m.videoEpoch++
+	}
 	m.videoEnabled.Store(on)
 	m.videoOverride.Store(true)
 	m.videoSendMu.Unlock()
@@ -688,10 +692,38 @@ func (m *MediaCallSession) SetVideoEnabled(on bool) {
 	}
 }
 
-func (m *MediaCallSession) writeVideoDatagram(conn *net.UDPConn, peer *net.UDPAddr, packet []byte) bool {
+// InvalidateVideoSource retires frames already taken by the sender, without
+// changing whether video or audio is enabled. When switching cameras or
+// sharing a screen, stop the old producer and drain its input queue first.
+func (m *MediaCallSession) InvalidateVideoSource() {
+	if m == nil {
+		return
+	}
+	m.videoSendMu.Lock()
+	m.videoEpoch++
+	m.videoSendMu.Unlock()
+}
+
+// Read and tag a frame atomically with respect to source changes. The lock
+// covers a non-blocking receive only, never packetization or encoding.
+func (m *MediaCallSession) takeVideoFrame(input <-chan []byte) (frame []byte, epoch uint64, enabled bool) {
 	m.videoSendMu.Lock()
 	defer m.videoSendMu.Unlock()
 	if !m.isVideoEnabled() {
+		return nil, m.videoEpoch, false
+	}
+	select {
+	case frame, ok := <-input:
+		return frame, m.videoEpoch, ok && len(frame) > 0
+	default:
+		return nil, m.videoEpoch, true
+	}
+}
+
+func (m *MediaCallSession) writeVideoDatagram(epoch uint64, conn *net.UDPConn, peer *net.UDPAddr, packet []byte) bool {
+	m.videoSendMu.Lock()
+	defer m.videoSendMu.Unlock()
+	if epoch != m.videoEpoch || !m.isVideoEnabled() {
 		return false
 	}
 	if _, err := conn.WriteToUDP(packet, peer); err != nil {
@@ -1820,15 +1852,13 @@ func (m *MediaCallSession) runMediaLoopInternal() {
 			}
 
 		case <-vidTicker.C:
-			if !m.isVideoEnabled() {
+			auBytes, epoch, enabled := m.takeVideoFrame(inputVideo)
+			if !enabled {
 				continue
 			}
-			var auBytes []byte
-			select {
-			case au := <-inputVideo:
-				auBytes = au
+			if auBytes != nil {
 				startedFileV = true
-			default:
+			} else {
 				if startedFileV {
 					continue
 				}
@@ -1869,12 +1899,12 @@ func (m *MediaCallSession) runMediaLoopInternal() {
 				vidSeq++
 				if tok != 0 {
 					wire := wrapZaloRelayPacket(0x0D, tok, vpkt)
-					if !m.writeVideoDatagram(rtpConn, rtpAddr, wire) {
+					if !m.writeVideoDatagram(epoch, rtpConn, rtpAddr, wire) {
 						frameComplete = false
 						break
 					}
 				} else {
-					if !m.writeVideoDatagram(rtpConn, rtpAddr, vpkt) {
+					if !m.writeVideoDatagram(epoch, rtpConn, rtpAddr, vpkt) {
 						frameComplete = false
 						break
 					}
