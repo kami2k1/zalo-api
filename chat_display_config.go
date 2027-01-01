@@ -22,6 +22,7 @@ type ChatDisplayConfig struct {
 	DatePickerV2             bool `json:"date_picker_v2,omitempty"`
 	DatePickerDisablePresets bool `json:"date_picker_disable_presets,omitempty"`
 
+	PhotoOCR           PhotoOCRConfig     `json:"photo_ocr,omitzero"`
 	NotificationTiming NotificationTiming `json:"notification_timing,omitzero"`
 	InChatSearch       InChatSearchConfig `json:"in_chat_search,omitzero"`
 }
@@ -106,6 +107,9 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 			}
 		}
 		// Both authen-info and server-info feed the remote notification cache.
+		if raw, ok := features["zocr"].(map[string]any); ok {
+			v.PhotoOCR.merge(raw)
+		}
 		if raw, ok := features["out_app_notification"].(map[string]any); ok {
 			v.NotificationTiming.merge(raw)
 		}
