@@ -191,9 +191,17 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 ## `client`
 
 - `BroadcastConfig() BroadcastConfig`
+- `ChatDisplayConfig() ChatDisplayConfig`
 - `Close() error`
+- `ForwardConfig() ForwardConfig`
+- `ImageLoadConfig() ImageLoadConfig`
+- `ImageShelfLife() ImageShelfLifeConfig`
+- `InChatSearchConfig() InChatSearchConfig`
 - `Listen(ctx context.Context) error`
+- `MediaStoreConfig() MediaStoreConfig`
+- `NotificationTiming() NotificationTiming`
 - `PhoneSyncConfig() PhoneSyncConfig`
+- `PhotoOCRConfig() PhotoOCRConfig`
 - `QueueCursor(queueKey string) (QueueCursor, bool)`
 - `ReceiptConfig() ReceiptConfig`
 - `SelfID() model.ID`
@@ -246,11 +254,13 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 - `GetGroupOfflineCM(ctx context.Context, payload map[string]any) (json.RawMessage, error)`
 - `GetLastMsgs(ctx context.Context, threadIDLastMsgID any) (json.RawMessage, error)`
 - `GetLastSeen(ctx context.Context, threadIDs any) (json.RawMessage, error)`
+- `GetLastSeenTabs(ctx context.Context, tabs []ChatTab) ([]TabSeen, error)`
 - `GetUnreadMarks(ctx context.Context) (json.RawMessage, error)`
 - `ListArchived(ctx context.Context, version int64) (json.RawMessage, error)`
 - `ListHidden(ctx context.Context) (json.RawMessage, error)`
 - `ListPinned(ctx context.Context) (json.RawMessage, error)`
 - `ListSuggested(ctx context.Context) (json.RawMessage, error)`
+- `MarkTabsSeen(ctx context.Context, tabs []TabSeen) error`
 - `RemoveUnreadMark(ctx context.Context, targets []UnreadMarkTarget) (json.RawMessage, error)`
 - `ResetHidden(ctx context.Context) error`
 - `UpdateArchived(ctx context.Context, actionType int, conversations any, version int64) (json.RawMessage, error)`
@@ -284,6 +294,7 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 - `OnQueueOverflow(fn func(context.Context, event.QueueOverflow)) func()`
 - `OnRawFrame(fn func(context.Context, event.RawFrame)) func()`
 - `OnReaction(fn func(context.Context, event.Reaction)) func()`
+- `OnReactionRead(fn func(context.Context, event.ReactionRead)) func()`
 - `OnSeen(fn func(context.Context, event.Seen)) func()`
 - `OnSyncState(fn func(context.Context, event.SyncState)) func()`
 - `OnTyping(fn func(context.Context, event.Typing)) func()`
@@ -401,6 +412,7 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 - `AddBlockedMembersWithResult(ctx context.Context, groupID model.ID, uids []model.ID) (*GroupBatchMemberResult, error)`
 - `Analyse(ctx context.Context, groupIDs []model.ID) (json.RawMessage, error)`
 - `ChangeOwner(ctx context.Context, groupID model.ID, newOwnerID model.ID) error`
+- `CheckQuotaCommunityMember(ctx context.Context, groupID, uid model.ID) (*CommunityMemberQuota, error)`
 - `Create(ctx context.Context, req CreateGroupReq) (*model.GroupInfo, error)`
 - `DeleteConversation(ctx context.Context, groupID model.ID, lastMsgID string, onlyMe int) (json.RawMessage, error)`
 - `DeleteConversationAt(ctx context.Context, groupID model.ID, last ConversationWatermark, encrypted bool) (json.RawMessage, error)`
@@ -569,6 +581,7 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 - `RegisterBizTrialV2(ctx context.Context, payload map[string]any) (json.RawMessage, error)`
 - `ReportAbuse(ctx context.Context, payload map[string]any) (json.RawMessage, error)`
 - `ReportAbuseV2(ctx context.Context, payload map[string]any) (json.RawMessage, error)`
+- `ResolveMobileIDs(ctx context.Context, users, groups []model.ID) ([]model.ID, []model.ID, error)`
 - `ReuseAvatar(ctx context.Context, photoID string, postSocial int) (json.RawMessage, error)`
 - `SetMode(ctx context.Context, status int) error`
 - `SetMute(ctx context.Context, req SetMuteReq) error`
@@ -600,6 +613,7 @@ Các chữ ký bên dưới được tạo từ mã Go bằng `go run ./internal
 - `GetMe(ctx context.Context) (json.RawMessage, error)`
 - `GetSeasonalSetting(ctx context.Context) (json.RawMessage, error)`
 - `ListRecentSearch(ctx context.Context) (json.RawMessage, error)`
+- `ListRecentSearchAt(ctx context.Context, version int64) (json.RawMessage, error)`
 - `Rating(ctx context.Context, payload map[string]any) (json.RawMessage, error)`
 - `SendFeedback(ctx context.Context, payload map[string]any) (json.RawMessage, error)`
 - `Update(ctx context.Context, key string, value any) (json.RawMessage, error)`

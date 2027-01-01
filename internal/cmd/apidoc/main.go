@@ -27,9 +27,12 @@ func main() {
 	if !found {
 		log.Fatal("missing generated section marker")
 	}
-	files, err := filepath.Glob("*.go")
+	files, err := filepath.Glob(filepath.Join("client", "*.go"))
 	if err != nil {
 		log.Fatal(err)
+	}
+	if len(files) == 0 {
+		log.Fatal("run apidoc from the module root with client sources available")
 	}
 	methods := map[string][]string{}
 	var legacy []string

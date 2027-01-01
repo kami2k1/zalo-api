@@ -4,8 +4,12 @@
 
 ## Chọn đúng repo
 
-- [zalo-api](https://github.com/kami2k1/zalo-api) xử lý kết nối, sự kiện, các dịch vụ và kiểu dữ liệu. Bắt đầu từ `client_events.go`, `event/`, `model/` hoặc `service_*.go`.
-- [zalo-go](https://github.com/kami2k1/zalo-go) xử lý giao diện SDL, kho cục bộ, đồng bộ và cuộc gọi. Bắt đầu từ `sync.go`, `offline_reload.go`, `internal/inbox/` hoặc `calls.go`.
+- [zalo-api](https://github.com/kami2k1/zalo-api) xử lý kết nối, sự kiện, các dịch vụ và kiểu dữ liệu. Bắt đầu từ `client/client_events.go`, `event/`, `model/` hoặc `client/service_*.go`.
+- [zalo-go](https://github.com/kami2k1/zalo-go) xử lý giao diện SDL, kho cục bộ, đồng bộ và cuộc gọi. Bắt đầu từ `internal/desktop/sync.go`, `internal/desktop/offline_reload.go`, `internal/inbox/` hoặc `internal/desktop/calls.go`.
+
+## Giữ tương thích import
+
+Đặt triển khai và kiểm thử trong `client/`. Sau khi sửa API, chạy `go generate .` ở gốc module để tạo lại `zalo.go` rồi chạy `go run ./internal/cmd/apidoc` để cập nhật tài liệu. Đưa cả hai kết quả vào PR nếu có thay đổi. Lệnh `go run ./internal/cmd/facade -check` chỉ kiểm tra, không ghi đè tệp. Các ví dụ và [bài kiểm thử tương thích](client/facade_test.go) dùng đường dẫn import gốc.
 
 ## Chuẩn bị và kiểm thử
 
@@ -17,6 +21,7 @@ cd zalo-api
 git remote add upstream https://github.com/kami2k1/zalo-api.git
 git switch -c fix/offline-reload
 go mod verify
+go run ./internal/cmd/facade -check
 go vet ./...
 go test -count=1 ./...
 go -C signal test -count=1 ./...
@@ -29,8 +34,11 @@ Muốn sửa đồng thời hai dự án, clone cả hai cạnh nhau rồi chạ
 ```sh
 go work init ./zalo-api ./zalo-go
 go -C zalo-go list -m github.com/kami2k1/zalo-api
-go -C zalo-go test ./internal/...
+go -C zalo-go build ./...
+go -C zalo-go test ./internal/inbox ./internal/search ./internal/photo ./internal/ocr
 ```
+
+Kiểm thử giao diện trong `internal/desktop` cần SDL2. Trên Windows, chạy `.\build.ps1` trong thư mục `zalo-go`.
 
 Giữ `go.work` và `go.work.sum` trên máy. Khi gửi PR, thử lại với `GOWORK=off` để phát hiện phụ thuộc chỉ có trên máy. Nếu thay đổi cần bản core mới, hãy gửi PR core trước và ghi rõ phiên bản cần cập nhật trong PR ứng dụng. Xem [Go workspaces](https://go.dev/doc/tutorial/workspaces).
 

@@ -1,6 +1,6 @@
 # Gọi Video/Thoại Pure Go (`client.Call.DialMediaCall`)
 
-Bot gọi Zalo 1-1 và phát video H.264 cùng âm thanh Opus từ tệp media. Mã Go có thể biên dịch với `CGO_ENABLED=0` cho Linux, macOS và Windows. Việc chuyển mã dùng FFmpeg bên ngoài. Xem [`call_media.go`](../call_media.go).
+Bot gọi Zalo 1-1 và phát video H.264 cùng âm thanh Opus từ tệp media. Mã Go có thể biên dịch với `CGO_ENABLED=0` cho Linux, macOS và Windows. Việc chuyển mã dùng FFmpeg bên ngoài. Xem [`call_media.go`](../client/call_media.go).
 
 ## 1. Yêu cầu
 
@@ -116,7 +116,7 @@ func CallVideo(parent context.Context, uid model.ID, mediaPath string) error {
 - **Icon mic gạch đỏ `[Min 🔇]`**: biến mất khi gửi `GetInfo` với `"isOnMic": 0`. Cờ này mang nghĩa ngược với tên gọi.
 - **Chất lượng audio là trần của Zalo**: codec duy nhất được chấp nhận là `opus/16000/1`. Thử `opus/48000/2` thì callee không vào được cuộc gọi. Mono 16kHz chỉ giữ dải tần tới 8kHz, nên nhạc nghe kém hơn file gốc.
 - **Không dùng `volume=2.0`**: khuếch đại làm méo tiếng. Dùng `alimiter` để chống vỡ.
-- Cấu hình mặc định ở [media_cache.go](../media_cache.go). Chất lượng nghe và tỷ lệ mất gói phụ thuộc thiết bị và đường truyền.
+- Cấu hình mặc định ở [media_cache.go](../client/media_cache.go). Chất lượng nghe và tỷ lệ mất gói phụ thuộc thiết bị và đường truyền.
 - **Không có tiếng dù gửi đúng?** Kiểm tra thiết bị phát của máy nhận (nhiều loa/tai nghe, thiết bị mặc định của Zalo). Đã gặp trường hợp này khi test, không phải lỗi code.
 - **Kết nối ngẫu nhiên hỏng**: có lần `audRx=0`, callee hiện "Kết nối không ổn định". Gọi lại thường ổn. Kiểm tra `STATS`: `audRx` và `rtcpRx` phải tăng liên tục.
 - **Đóng cửa sổ Zalo Call cũ** trước khi gọi lại, nếu không callee dễ báo từ chối (`rejected_status_1`).

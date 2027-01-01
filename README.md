@@ -23,6 +23,14 @@ Zalo Go đặt `Config.DesktopVersion = 700` theo Zalo PC 26.12.20. Khi tạo m�
 - **22 nhóm API**
   `Auth`, `Message`, `File`, `Group`, `Friend`, `Profile`, `Conv`, `Board`, `Poll`, `Label`, `Alias`, `QuickMsg`, `AutoReply`, `Catalog`, `Transfer`, `Sticker`, `Cloud`, `Translate`, `Call`, `E2EE`, `Setting`, `Raw`.
 
+## Cấu trúc mã nguồn
+
+- [client/](client/) chứa triển khai các dịch vụ, phiên đăng nhập, cuộc gọi và bài kiểm thử tương ứng. Xem [client.go](client/client.go) để tìm điểm khởi tạo.
+- [event/](event/) và [model/](model/) chứa kiểu sự kiện và dữ liệu. Các ví dụ dùng thư viện nằm trong [cmd/examples/](cmd/examples/).
+- [zalo.go](zalo.go) giữ đường dẫn import `github.com/kami2k1/zalo-api` với tên package `zalo`. Mã đang dùng `zalo.NewClient` không cần đổi import. File này được tạo bằng `go generate .`. Hãy sửa mã trong `client/` rồi chạy lại lệnh đó.
+
+Kiểu dữ liệu ở gốc là bí danh của kiểu trong `client`. Vì vậy `reflect.Type.PkgPath()` của các kiểu đã chuyển sẽ có hậu tố `/client`. Dùng `errors.Is` và `errors.As` để kiểm tra lỗi. Không gán lại các biến lỗi công khai vì việc gán ở package này không cập nhật biến ở package kia.
+
 ## Cài đặt
 
 ```bash
@@ -128,6 +136,7 @@ go run ./cmd/zalo-cli listen
 ## Kiểm tra cục bộ
 
 ```bash
+go run ./internal/cmd/facade -check
 go build ./...
 go vet ./...
 go test -count=1 ./...
