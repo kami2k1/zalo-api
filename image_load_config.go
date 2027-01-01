@@ -5,10 +5,11 @@ package zalo
 // Configured distinguishes an explicit zero from sessions saved before
 // these fields were available.
 type ImageLoadConfig struct {
-	Configured         bool `json:"configured"`
-	MaxServerProcessMS int  `json:"max_server_process_time"`
-	NotReadyDelayMS    int  `json:"not_ready_delay"`
-	MaxRetries         int  `json:"maxtry_all"`
+	ShelfLife          ImageShelfLifeConfig `json:"shelf_life,omitzero"`
+	Configured         bool                 `json:"configured"`
+	MaxServerProcessMS int                  `json:"max_server_process_time"`
+	NotReadyDelayMS    int                  `json:"not_ready_delay"`
+	MaxRetries         int                  `json:"maxtry_all"`
 }
 
 func defaultImageLoadConfig() ImageLoadConfig {
@@ -18,6 +19,7 @@ func defaultImageLoadConfig() ImageLoadConfig {
 func (v ImageLoadConfig) normalized() ImageLoadConfig {
 	d := defaultImageLoadConfig()
 	if !v.Configured {
+		d.ShelfLife = v.ShelfLife
 		return d
 	}
 	if v.MaxServerProcessMS < 0 || v.MaxServerProcessMS > 86400000 {
@@ -51,6 +53,7 @@ func (c *Client) ingestImageLoadConfig(config map[string]any) {
 		settings, _ := config[name].(map[string]any)
 		features, _ := settings["features"].(map[string]any)
 		image, _ := features["image"].(map[string]any)
+		v.ShelfLife.merge(image)
 		for _, field := range []struct {
 			key   string
 			value *int
@@ -66,7 +69,7 @@ func (c *Client) ingestImageLoadConfig(config map[string]any) {
 			}
 		}
 	}
-	if v.Configured {
+	if v.Configured || v.ShelfLife.Configured {
 		c.session.ImageLoad = v
 	}
 }
