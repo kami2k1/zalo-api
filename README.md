@@ -7,7 +7,9 @@ Thư viện Go cho người phát triển ứng dụng và bot. Dự án desktop
 
 [Đóng góp](CONTRIBUTING.md) · [Tra hàm core, JS và giao diện](map.md) · [Đối chiếu JavaScript của Zalo PC](docs/PC-REFERENCE.md) · [Báo lỗi bảo mật](SECURITY.md) · [MIT](LICENSE)
 
-Thư viện **Pure Go (`CGO_ENABLED=0`)** dành cho Zalo PC (`26.10.20`, `type=24`, `zpw_ver=694`, `zpw_type=30`), hỗ trợ đăng nhập QR trên CLI/Web, khôi phục phiên `session.json`, nhận sự kiện thời gian thực qua WebSocket nhị phân với cơ chế đăng ký hàm kiểu Go (`client.Handle.On(...)`), và **22 nhóm dịch vụ**. Xem [phạm vi hỗ trợ và thay đổi API](./docs/MIGRATION.md).
+Thư viện **Pure Go (`CGO_ENABLED=0`)** hỗ trợ đăng nhập QR trên CLI/Web, khôi phục phiên `session.json`, nhận sự kiện thời gian thực qua WebSocket nhị phân với cơ chế đăng ký hàm kiểu Go (`client.Handle.On(...)`), và **22 nhóm dịch vụ**. Xem [phạm vi hỗ trợ và thay đổi API](./docs/MIGRATION.md).
+
+Zalo Go đặt `Config.DesktopVersion = 700` theo Zalo PC 26.12.20. Khi tạo máy khách hoặc nạp phiên, thư viện dùng mã nền tảng Windows 24, Linux 25 hoặc macOS 23. Nếu để trường này bằng 0, thư viện giữ cách khôi phục phiên cũ và mặc định dùng phiên bản 694, loại 24 cho phiên mới. Phiên bản có thể ảnh hưởng đến các tùy chọn do máy chủ trả về.
 
 ## Tính năng nổi bật
 

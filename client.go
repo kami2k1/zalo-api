@@ -72,7 +72,7 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	registry := endpoints.NewRegistry()
-	registry.RestoreVersions(snapshot.ZPWVersion, snapshot.ZPWType, snapshot.LoginType)
+	cfg.restoreClientVersions(registry, snapshot)
 	if cfg.AuthDomain != "" {
 		registry.SetAuthDomain(cfg.AuthDomain)
 	}

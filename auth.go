@@ -346,7 +346,7 @@ func (a *AuthService) LoginSession(ctx context.Context, snapshot SessionSnapshot
 	}
 	// Persist the effective device identity even for partial session imports.
 	snapshot.IMEI, snapshot.ComputerName, snapshot.Language, snapshot.FirstLaunchTime = a.client.http.Identity()
-	a.client.registry.RestoreVersions(snapshot.ZPWVersion, snapshot.ZPWType, snapshot.LoginType)
+	a.client.config.restoreClientVersions(a.client.registry, snapshot)
 	snapshot.ZPWVersion, snapshot.ZPWType, snapshot.LoginType = a.client.registry.Versions()
 	a.client.registry.RestoreServiceMap(snapshot.WSEndpoints, snapshot.ServiceDomains)
 	snapshot.Send2MeName = cloneStringMap(snapshot.Send2MeName)

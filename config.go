@@ -41,6 +41,10 @@ type QueueCursorStore interface {
 }
 
 type Config struct {
+	// DesktopVersion selects the app's installed PC protocol version and
+	// platform at startup and when importing a saved desktop session. The
+	// zero value preserves the library's usual version restoration rules.
+	DesktopVersion   int
 	SessionFile      string
 	SessionCodec     SessionCodec
 	OnSessionChange  func(SessionSnapshot)
