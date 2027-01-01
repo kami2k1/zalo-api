@@ -3,6 +3,8 @@ package zalo
 // ChatDisplayConfig is a per-account copy of the renderer's input and
 // group status settings. Zero is a valid sticker limit and debounce delay.
 type ChatDisplayConfig struct {
+	AutoScrollPixels         int  `json:"auto_scroll_pixels,omitempty"`
+	AutoScrollConfigured     bool `json:"auto_scroll_configured,omitempty"`
 	SendToMeEnabled          bool `json:"send_to_me_enabled,omitempty"`
 	RecentSearchSync         bool `json:"recent_search_sync,omitempty"`
 	RecentSearchContactLimit int  `json:"recent_search_contact_limit"`
@@ -67,6 +69,15 @@ func (v ChatDisplayConfig) normalized() ChatDisplayConfig {
 	return v
 }
 
+// AutoScrollThreshold is the exclusive distance from the bottom at which
+// incoming messages follow the latest row. Zero explicitly disables following.
+func (v ChatDisplayConfig) AutoScrollThreshold() int {
+	if !v.AutoScrollConfigured || v.AutoScrollPixels < 0 || v.AutoScrollPixels > 2147483647 {
+		return 100
+	}
+	return v.AutoScrollPixels
+}
+
 // ChatDisplayConfig provides the PC defaults for clients without saved settings.
 func (c *Client) ChatDisplayConfig() ChatDisplayConfig {
 	if c == nil {
@@ -94,6 +105,17 @@ func (c *Client) ingestChatDisplayConfig(config map[string]any) {
 			}
 		}
 		features, _ := settings["features"].(map[string]any)
+		// PC 26.12.20 advanced remote config uses a case-sensitive UI key.
+		list, _ := features["chat_list"].(map[string]any)
+		ui, _ := list["UI"].(map[string]any)
+		behavior, _ := ui["behavior"].(map[string]any)
+		auto, _ := behavior["auto_scroll_to_bottom"].(map[string]any)
+		raw := auto["receiving_new_messages"]
+		if _, text := raw.(string); !text {
+			if pixels, ok := serverConfigInt(raw, 0, 2147483647); ok {
+				v.AutoScrollPixels, v.AutoScrollConfigured = pixels, true
+			}
+		}
 		// PC 26.12.20 reads date_picker_filter from server-info. Its
 		// renderer compares both switches with true (not truthiness).
 		if key == "setttings" {

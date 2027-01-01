@@ -65,3 +65,38 @@ func TestChatDisplayDefaultsPartialUpdatesAndRestore(t *testing.T) {
 		t.Fatal("leaked between accounts")
 	}
 }
+
+func TestChatAutoScrollThreshold(t *testing.T) {
+	c := &Client{}
+	if c.ChatDisplayConfig().AutoScrollThreshold() != 100 {
+		t.Fatal("wrong default")
+	}
+	set := func(key string, raw any) int {
+		policy := map[string]any{"receiving_new_messages": raw}
+		list := map[string]any{"UI": map[string]any{"behavior": map[string]any{"auto_scroll_to_bottom": policy}}}
+		c.ingestServerInfoConfig(map[string]any{key: map[string]any{"features": map[string]any{"chat_list": list}}})
+		return c.ChatDisplayConfig().AutoScrollThreshold()
+	}
+	if set("settings", float64(47)) != 47 {
+		t.Fatal("login override ignored")
+	}
+	for _, invalid := range []any{"75", false, -1, 0.5, nil, 1e20} {
+		if set("setttings", invalid) != 47 {
+			t.Fatalf("accepted %v", invalid)
+		}
+	}
+	if set("setttings", float64(0)) != 0 {
+		t.Fatal("cannot disable follow")
+	}
+	data, err := json.Marshal(c.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := &Client{}
+	if err := json.Unmarshal(data, &fresh.session); err != nil {
+		t.Fatal(err)
+	}
+	if fresh.ChatDisplayConfig().AutoScrollThreshold() != 0 || (*Client)(nil).ChatDisplayConfig().AutoScrollThreshold() != 100 {
+		t.Fatal("incorrect restore or default")
+	}
+}
